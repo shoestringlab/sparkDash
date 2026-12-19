@@ -192,6 +192,17 @@ export function LlmMgrPanel({ sparkId, className }: LlmMgrPanelProps) {
     }
   }, [sparkId]);
 
+  // A different Spark is a different host: drop host-scoped state and reload
+  // profiles if a switch/start dialog is still open.
+  useEffect(() => {
+    setView({ kind: "none" });
+    setAction(null);
+    setProfiles(null);
+    setPickedProfile("");
+    setConfirmStop(false);
+    if (manageMode !== "none") void openManage(manageMode);
+  }, [sparkId]);
+
   const kick = useCallback(
     async (body: { action: "switch" | "start" | "stop"; profile?: string }) => {
       setActionBusy(true);
