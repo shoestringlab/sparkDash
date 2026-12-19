@@ -22,7 +22,7 @@ import { TailscalePanel } from "./TailscalePanel";
 import { AtticPanel } from "./AtticPanel";
 import { LlmPanel } from "./LlmPanel";
 import { ComfyPanel } from "./ComfyPanel";
-import { LlmHostPanel } from "./LlmHostPanel";
+import { LlmMgrPanel } from "./LlmMgrPanel";
 import { RuntimesPanel } from "../ui/RuntimeChips";
 import { LlmModelsPanel } from "./LlmModelsPanel";
 import { RocePanel } from "./RocePanel";
@@ -432,7 +432,7 @@ export function SparkPage({
             {view === "all" && showSvc && comfyPanel && <Item order={4}>{comfyPanel}</Item>}
             {llmOn && (
               <Item order={5}>
-                <LlmHostPanel sparkId={spark.id} />
+                <LlmMgrPanel sparkId={spark.id} />
               </Item>
             )}
             {view === "all" && showSvc && idlePortsBar && (

@@ -15,11 +15,11 @@ import { LlmProbe } from "./collectors/LlmProbe.js";
 import { detectLlmMovedToWorker, reconcileMovedEngineHints } from "./sparks/LlmMovedToWorker.js";
 import { sshExec } from "./collectors/ssh.js";
 import { comfyCancelJob } from "./collectors/comfyActions.js";
-import { LlmHostProbe } from "./collectors/LlmHostProbe.js";
+import { LlmMgrProbe, LLMMGR_MISSING } from "./collectors/LlmMgrProbe.js";
 import {
-  startLlmHostAction,
-  getLlmHostAction,
-} from "./collectors/LlmHostActions.js";
+  startLlmMgrAction,
+  getLlmMgrAction,
+} from "./collectors/LlmMgrActions.js";
 import {
   validateSparkTarget,
   validateNasOptions,
@@ -1557,29 +1557,29 @@ app.put("/api/sparks/:id/llm-ports/:port/api-key", (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// llm-host — what /opt/llm-host's llm-model@ subsystem is doing on this Spark:
+// llm-mgr — what /opt/llm-mgr's llm-mgr@ subsystem is doing on this Spark:
 // loaded profile + engine readiness + cluster node health, the unit's
 // journal, and the per-rank crash logs a cluster launcher leaves behind.
 // Read-only on purpose: switch/start/stop stay operator actions on the box.
 // ---------------------------------------------------------------------------
 
-app.get("/api/sparks/:id/llmhost", async (req, res) => {
+app.get("/api/sparks/:id/llmmgr", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   try {
-    res.json(await new LlmHostProbe(spark).status());
+    res.json(await new LlmMgrProbe(spark).status());
   } catch (err) {
     res.status(500).json({ ok: false, error: String(err.message || err) });
   }
 });
 
 // journalctl tail for the running (or named) instance. Query: profile, lines (1–2000).
-app.get("/api/sparks/:id/llmhost/logs", async (req, res) => {
+app.get("/api/sparks/:id/llmmgr/logs", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   try {
     res.json(
-      await new LlmHostProbe(spark).journal({
+      await new LlmMgrProbe(spark).journal({
         profile: req.query.profile,
         lines: req.query.lines,
       })
@@ -1591,19 +1591,19 @@ app.get("/api/sparks/:id/llmhost/logs", async (req, res) => {
 
 // Crash-log index per cluster node (a worker's rank logs live on the worker;
 // the probe forwards through the head). Query: profile, lines (1–500).
-app.get("/api/sparks/:id/llmhost/crash-logs", async (req, res) => {
+app.get("/api/sparks/:id/llmmgr/crash-logs", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   const profile = req.query.profile;
   if (!profile) return res.status(400).json({ error: "profile query param required" });
-  const status = await new LlmHostProbe(spark).status();
+  const status = await new LlmMgrProbe(spark).status();
   if (!status.ok) return res.json(status);
   if (!status.present) return res.json({ ok: true, present: false });
   const nodes =
     Array.isArray(status.status?.cluster) && status.status.cluster.length
       ? status.status.cluster.map((n) => n.node)
       : [null];
-  const probe = new LlmHostProbe(spark);
+  const probe = new LlmMgrProbe(spark);
   const lists = await Promise.all(
     nodes.map(async (node) => ({
       node,
@@ -1619,7 +1619,7 @@ app.get("/api/sparks/:id/llmhost/crash-logs", async (req, res) => {
 });
 
 // Tail one crash log. Query: file (required), profile, node, lines (1–5000).
-app.get("/api/sparks/:id/llmhost/crash-logs/tail", async (req, res) => {
+app.get("/api/sparks/:id/llmmgr/crash-logs/tail", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   const { file, profile, node } = req.query;
@@ -1627,7 +1627,7 @@ app.get("/api/sparks/:id/llmhost/crash-logs/tail", async (req, res) => {
   if (!profile) return res.status(400).json({ error: "profile query param required" });
   try {
     res.json(
-      await new LlmHostProbe(spark).crashLogTail({
+      await new LlmMgrProbe(spark).crashLogTail({
         profile: String(profile),
         node: node ? String(node) : undefined,
         file: String(file),
@@ -1640,18 +1640,18 @@ app.get("/api/sparks/:id/llmhost/crash-logs/tail", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// llm-host process management (Tier 2). One background action per Spark,
-// polled at /llmhost/action — a switch is minutes, never a request/response.
+// llm-mgr process management (Tier 2). One background action per Spark,
+// polled at /llmmgr/action — a switch is minutes, never a request/response.
 // ---------------------------------------------------------------------------
 
-/** `llm-model list --json` for the switch/start pickers. */
-app.get("/api/sparks/:id/llmhost/profiles", async (req, res) => {
+/** `llm-mgr list --json` for the switch/start pickers. */
+app.get("/api/sparks/:id/llmmgr/profiles", async (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   try {
-    const out = await new LlmHostProbe(spark)._run(["list", "--json"], 25000);
+    const out = await new LlmMgrProbe(spark)._run(["list", "--json"], 25000);
     const trimmed = String(out).trim();
-    if (trimmed === "__LLMHOST_MISSING__") {
+    if (trimmed === LLMMGR_MISSING) {
       return res.json({ ok: true, present: false });
     }
     res.json({ ok: true, profiles: JSON.parse(trimmed) });
@@ -1661,21 +1661,21 @@ app.get("/api/sparks/:id/llmhost/profiles", async (req, res) => {
 });
 
 /** Start switch/start/stop. Body: { action, profile? }. 202 with the job. */
-app.post("/api/sparks/:id/llmhost/action", (req, res) => {
+app.post("/api/sparks/:id/llmmgr/action", (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
   if (spark.workerNode) {
-    return res.status(400).json({ error: "Worker nodes do not run the llm-model unit" });
+    return res.status(400).json({ error: "Worker nodes do not run the llm-mgr unit" });
   }
   try {
-    const { job } = startLlmHostAction(spark, {
+    const { job } = startLlmMgrAction(spark, {
       action: req.body?.action,
       profile: req.body?.profile,
     });
     res.status(202).json({ ok: true, job });
   } catch (err) {
     if (err.statusCode === 409) return res.status(409).json({ ok: false, error: err.message });
-    if (/Invalid llm-host|Unknown action/.test(err.message)) {
+    if (/Invalid llm-mgr|Unknown action/.test(err.message)) {
       return res.status(400).json({ ok: false, error: err.message });
     }
     res.status(500).json({ ok: false, error: String(err.message || err) });
@@ -1683,10 +1683,10 @@ app.post("/api/sparks/:id/llmhost/action", (req, res) => {
 });
 
 /** Poll the current/last action for this Spark. */
-app.get("/api/sparks/:id/llmhost/action", (req, res) => {
+app.get("/api/sparks/:id/llmmgr/action", (req, res) => {
   const spark = registry.getSpark(req.params.id);
   if (!spark) return res.status(404).json({ error: "Spark not found" });
-  res.json({ ok: true, job: getLlmHostAction(spark.id) });
+  res.json({ ok: true, job: getLlmMgrAction(spark.id) });
 });
 
 /**

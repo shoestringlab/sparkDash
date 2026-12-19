@@ -1,5 +1,5 @@
 /**
- * llm-host client — what /opt/llm-host's llm-model@ subsystem is doing on a
+ * llm-mgr client — what /opt/llm-mgr's llm-mgr@ subsystem is doing on a
  * Spark. Read-only: status, the unit journal, and the per-rank crash logs a
  * cluster launcher leaves behind. Process management (switch/start/stop)
  * deliberately has no path here yet.
@@ -26,20 +26,20 @@ async function apiFetch<T>(path: string, opts?: RequestInit): Promise<T> {
   return res.json();
 }
 
-export interface LlmHostClusterNode {
+export interface LlmMgrClusterNode {
   node: string;
   container: string;
   state: string;
   head: boolean;
 }
 
-export interface LlmHostClusterVram {
+export interface LlmMgrClusterVram {
   node: string;
   vram: Record<string, unknown> | null;
 }
 
-/** The `llm-model status --json` document (fields the UI renders). */
-export interface LlmHostStatus {
+/** The `llm-mgr status --json` document (fields the UI renders). */
+export interface LlmMgrStatus {
   host: string;
   profile: string | null;
   unit_state: string | null;
@@ -49,50 +49,50 @@ export interface LlmHostStatus {
   ready: boolean;
   served_ids: string[] | null;
   crosscheck: string;
-  cluster?: LlmHostClusterNode[] | null;
-  cluster_vram?: LlmHostClusterVram[] | null;
+  cluster?: LlmMgrClusterNode[] | null;
+  cluster_vram?: LlmMgrClusterVram[] | null;
   descriptor: Record<string, unknown>;
   [extra: string]: unknown;
 }
 
-export interface LlmHostStatusResponse {
+export interface LlmMgrStatusResponse {
   ok: boolean;
   present: boolean;
-  status?: LlmHostStatus;
+  status?: LlmMgrStatus;
   error?: string;
 }
 
-export interface LlmHostLogResponse {
+export interface LlmMgrLogResponse {
   ok: boolean;
   present?: boolean;
   text?: string;
   error?: string;
 }
 
-export interface LlmHostCrashLogFile {
+export interface LlmMgrCrashLogFile {
   file: string;
   path?: string;
   mtime?: number;
   bytes?: number;
 }
 
-export interface LlmHostCrashLogListResponse {
+export interface LlmMgrCrashLogListResponse {
   ok: boolean;
-  files?: LlmHostCrashLogFile[];
+  files?: LlmMgrCrashLogFile[];
   cliTooOld?: boolean;
   error?: string;
 }
 
-export interface LlmHostCrashLogsResponse {
+export interface LlmMgrCrashLogsResponse {
   ok: boolean;
   present?: boolean;
   profile?: string;
   cliTooOld?: boolean;
-  nodes?: Array<{ node: string | null } & LlmHostCrashLogListResponse>;
+  nodes?: Array<{ node: string | null } & LlmMgrCrashLogListResponse>;
   error?: string;
 }
 
-export interface LlmHostCrashLogTailResponse {
+export interface LlmMgrCrashLogTailResponse {
   ok: boolean;
   present?: boolean;
   file?: string;
@@ -109,40 +109,40 @@ function q(params: Record<string, string | number | undefined>): string {
   return s ? `?${s}` : "";
 }
 
-export function fetchLlmHostStatus(id: string): Promise<LlmHostStatusResponse> {
-  return apiFetch(`/api/sparks/${id}/llmhost`);
+export function fetchLlmMgrStatus(id: string): Promise<LlmMgrStatusResponse> {
+  return apiFetch(`/api/sparks/${id}/llmmgr`);
 }
 
-export function fetchLlmHostLogs(
+export function fetchLlmMgrLogs(
   id: string,
   opts?: { profile?: string; lines?: number }
-): Promise<LlmHostLogResponse> {
+): Promise<LlmMgrLogResponse> {
   return apiFetch(
-    `/api/sparks/${id}/llmhost/logs${q({
+    `/api/sparks/${id}/llmmgr/logs${q({
       profile: opts?.profile,
       lines: opts?.lines,
     })}`
   );
 }
 
-export function fetchLlmHostCrashLogs(
+export function fetchLlmMgrCrashLogs(
   id: string,
   opts: { profile: string; lines?: number }
-): Promise<LlmHostCrashLogsResponse> {
+): Promise<LlmMgrCrashLogsResponse> {
   return apiFetch(
-    `/api/sparks/${id}/llmhost/crash-logs${q({
+    `/api/sparks/${id}/llmmgr/crash-logs${q({
       profile: opts.profile,
       lines: opts.lines,
     })}`
   );
 }
 
-export function fetchLlmHostCrashLogTail(
+export function fetchLlmMgrCrashLogTail(
   id: string,
   opts: { profile: string; file: string; node?: string; lines?: number }
-): Promise<LlmHostCrashLogTailResponse> {
+): Promise<LlmMgrCrashLogTailResponse> {
   return apiFetch(
-    `/api/sparks/${id}/llmhost/crash-logs/tail${q({
+    `/api/sparks/${id}/llmmgr/crash-logs/tail${q({
       profile: opts.profile,
       file: opts.file,
       node: opts.node,
@@ -153,7 +153,7 @@ export function fetchLlmHostCrashLogTail(
 
 // ─── Process management (Tier 2) ──────────────────────────────────────────
 
-export interface LlmHostProfile {
+export interface LlmMgrProfile {
   profile: string;
   live: boolean;
   engine?: string;
@@ -163,14 +163,14 @@ export interface LlmHostProfile {
   [extra: string]: unknown;
 }
 
-export interface LlmHostProfilesResponse {
+export interface LlmMgrProfilesResponse {
   ok: boolean;
   present?: boolean;
-  profiles?: LlmHostProfile[];
+  profiles?: LlmMgrProfile[];
   error?: string;
 }
 
-export interface LlmHostActionJob {
+export interface LlmMgrActionJob {
   id: string;
   sparkId: string;
   action: "switch" | "start" | "stop";
@@ -182,26 +182,26 @@ export interface LlmHostActionJob {
   output?: string[];
 }
 
-export interface LlmHostActionResponse {
+export interface LlmMgrActionResponse {
   ok: boolean;
-  job: LlmHostActionJob | null;
+  job: LlmMgrActionJob | null;
   error?: string;
 }
 
-export function fetchLlmHostProfiles(id: string): Promise<LlmHostProfilesResponse> {
-  return apiFetch(`/api/sparks/${id}/llmhost/profiles`);
+export function fetchLlmMgrProfiles(id: string): Promise<LlmMgrProfilesResponse> {
+  return apiFetch(`/api/sparks/${id}/llmmgr/profiles`);
 }
 
-export function startLlmHostAction(
+export function startLlmMgrAction(
   id: string,
   body: { action: "switch" | "start" | "stop"; profile?: string }
-): Promise<LlmHostActionResponse> {
-  return apiFetch(`/api/sparks/${id}/llmhost/action`, {
+): Promise<LlmMgrActionResponse> {
+  return apiFetch(`/api/sparks/${id}/llmmgr/action`, {
     method: "POST",
     body: JSON.stringify(body),
   });
 }
 
-export function fetchLlmHostAction(id: string): Promise<LlmHostActionResponse> {
-  return apiFetch(`/api/sparks/${id}/llmhost/action`);
+export function fetchLlmMgrAction(id: string): Promise<LlmMgrActionResponse> {
+  return apiFetch(`/api/sparks/${id}/llmmgr/action`);
 }

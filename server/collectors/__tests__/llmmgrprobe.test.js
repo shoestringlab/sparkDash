@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { LlmHostProbe } from "../LlmHostProbe.js";
+import { LlmMgrProbe } from "../LlmMgrProbe.js";
 
 const STATUS_JSON = JSON.stringify({
   host: "spark2",
@@ -31,7 +31,7 @@ const CRASH_LIST_JSON = JSON.stringify([
 
 /** A probe whose _run returns a canned CLI output. */
 function probeReturning(out) {
-  const probe = new LlmHostProbe({
+  const probe = new LlmMgrProbe({
     isLocal: false,
     lanIp: "192.168.1.7",
     ssh: { host: "192.168.1.7", user: "rmunn", auth: "key" },
@@ -41,7 +41,7 @@ function probeReturning(out) {
 }
 
 function probeThrowing(err) {
-  const probe = new LlmHostProbe({
+  const probe = new LlmMgrProbe({
     isLocal: false,
     lanIp: "192.168.1.7",
     ssh: { host: "192.168.1.7", user: "rmunn", auth: "key" },
@@ -52,7 +52,7 @@ function probeThrowing(err) {
   return probe;
 }
 
-test("status parses llm-model's machine-readable output", async () => {
+test("status parses llm-mgr's machine-readable output", async () => {
   const res = await probeReturning(STATUS_JSON).status();
   assert.equal(res.ok, true);
   assert.equal(res.present, true);
@@ -62,7 +62,7 @@ test("status parses llm-model's machine-readable output", async () => {
 });
 
 test("status: CLI not installed is present:false, not an error", async () => {
-  const res = await probeReturning("__LLMHOST_MISSING__").status();
+  const res = await probeReturning("__LLMMGR_MISSING__").status();
   assert.equal(res.ok, true);
   assert.equal(res.present, false);
 });
@@ -95,9 +95,9 @@ test("crash-log list parses the index and filters junk entries", async () => {
   assert.equal(res.files[0].file, "20261006-052403-rank0.log.gz");
 });
 
-test("crash-log list: an old llm-model is flagged cliTooOld, not silently empty", async () => {
+test("crash-log list: an old llm-mgr is flagged cliTooOld, not silently empty", async () => {
   const res = await probeReturning(
-    "usage: llm-model [-h] ... error: unrecognized arguments: --json"
+    "usage: llm-mgr [-h] ... error: unrecognized arguments: --json"
   ).crashLogList({ profile: "p" });
   assert.equal(res.ok, false);
   assert.equal(res.cliTooOld, true);
@@ -115,7 +115,7 @@ test("crash-log tail returns the gz-decoded lines", async () => {
 });
 
 test("tokens with shell metacharacters are refused before any exec", async () => {
-  const probe = new LlmHostProbe({
+  const probe = new LlmMgrProbe({
     isLocal: false,
     lanIp: "192.168.1.7",
     ssh: { host: "192.168.1.7", user: "rmunn", auth: "key" },
@@ -126,10 +126,10 @@ test("tokens with shell metacharacters are refused before any exec", async () =>
         profile: "p",
         file: "x; rm -rf /",
       }),
-    /Invalid llm-host file/
+    /Invalid llm-mgr file/
   );
   await assert.rejects(
     () => probe.crashLogList({ profile: "p; reboot" }),
-    /Invalid llm-host profile/
+    /Invalid llm-mgr profile/
   );
 });

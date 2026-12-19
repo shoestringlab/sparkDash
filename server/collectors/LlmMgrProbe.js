@@ -1,44 +1,44 @@
 /**
- * LlmHostProbe — reads the llm-host subsystem (/opt/llm-host) on a Spark:
- * what llm-model@ instance is loaded, is the engine ready, is the cluster
+ * LlmMgrProbe — reads the llm-mgr subsystem (/opt/llm-mgr) on a Spark:
+ * what llm-mgr@ instance is loaded, is the engine ready, is the cluster
  * whole, and the per-rank crash logs a cluster launcher leaves behind.
  *
  * Works for local hosts and remote hosts (SSH via sshExec) — the same split
- * HermesProbe uses, minus the setpriv dance: llm-host only ever READS here
+ * HermesProbe uses, minus the setpriv dance: llm-mgr only ever READS here
  * (descriptor, journal, crash-log gz files are all world- or user-readable
  * and nothing is written), so the container's root is not an identity
  * problem. Mutations (switch/start/stop) deliberately have no path here yet.
  *
- * Everything runs through the `llm-model` CLI rather than poking files
+ * Everything runs through the `llm-mgr` CLI rather than poking files
  * directly: the CLI already resolves the running instance, the profile's
  * port, cross-checks descriptor vs engine, and — for `crash-logs --node` —
  * reaches the worker over the cluster's own SSH config, which the dashboard
  * cannot replicate for a spark1 blackholed from everywhere but the head.
- * `llm-model status --json` is a documented machine-readable surface; the
+ * `llm-mgr status --json` is a documented machine-readable surface; the
  * parsers below only re-shape its output.
  *
- * `crash-logs` needs llm-host >= the CRASH_LOG_GLOB addition (2026-10-06).
+ * `crash-logs` needs llm-mgr >= the CRASH_LOG_GLOB addition (2026-10-06).
  * An older CLI answers `unrecognized arguments` → surfaced as
- * { ok: false, cliTooOld: true } so the UI can say "upgrade llm-host"
+ * { ok: false, cliTooOld: true } so the UI can say "upgrade llm-mgr"
  * instead of "no crash logs".
  */
 
 import { execFile } from "child_process";
 import { sshExec } from "./ssh.js";
 
-export const LLMHOST_MISSING = "__LLMHOST_MISSING__";
-const CLI_PATH = process.env.LLM_HOST_CLI || "/opt/llm-host/llm-model";
+export const LLMMGR_MISSING = "__LLMMGR_MISSING__";
+const CLI_PATH = process.env.LLM_MGR_CLI || "/opt/llm-mgr/llm-mgr";
 const STATUS_TIMEOUT_MS = 25000; // status --json probes the engine + both nodes' VRAM
 const LOG_TIMEOUT_MS = 30000; // journalctl + a remote zcat round-trip
 
 /** Characters allowed in profile / node / file tokens passed to the remote
  * shell. Everything the CLI would take positionally is whitelisted rather
- * than quoted: a token that needs anything else is not a token llm-host
+ * than quoted: a token that needs anything else is not a token llm-mgr
  * minted (its own names are [a-z0-9._-] and launcher timestamps). */
 function safeToken(value, what) {
   const v = String(value ?? "").trim();
   if (!v || !/^[A-Za-z0-9._-]+$/.test(v)) {
-    throw new Error(`Invalid llm-host ${what}: ${JSON.stringify(String(value))}`);
+    throw new Error(`Invalid llm-mgr ${what}: ${JSON.stringify(String(value))}`);
   }
   return v;
 }
@@ -53,9 +53,9 @@ function clampLines(value, fallback, max) {
  * One class per Spark so tests can stub `_run` with canned CLI output.
  * `_run` receives the CLI argv (WITHOUT the program path) and resolves it
  * locally (execFile) or remotely (sshExec through a guarded one-liner that
- * reports a missing install as LLMHOST_MISSING instead of a shell error).
+ * reports a missing install as LLMMGR_MISSING instead of a shell error).
  */
-export class LlmHostProbe {
+export class LlmMgrProbe {
   constructor(spark) {
     this.spark = spark;
   }
@@ -67,7 +67,7 @@ export class LlmHostProbe {
     const quoted = cliArgs.map((a) => `'${String(a).replaceAll("'", "")}'`).join(" ");
     const cmd =
       `if [ -x ${CLI_PATH} ]; then ${CLI_PATH} ${quoted}; ` +
-      `else echo ${LLMHOST_MISSING}; fi`;
+      `else echo ${LLMMGR_MISSING}; fi`;
     return await sshExec(this.spark, cmd, { timeoutMs });
   }
 
@@ -79,9 +79,9 @@ export class LlmHostProbe {
         { timeout: timeoutMs, maxBuffer: 10 * 1024 * 1024 },
         (err, stdout) => {
           if (err && err.code === "ENOENT") {
-            resolve(LLMHOST_MISSING);
+            resolve(LLMMGR_MISSING);
           } else if (err) {
-            reject(new Error(`llm-model failed: ${err.message}`));
+            reject(new Error(`llm-mgr failed: ${err.message}`));
           } else {
             resolve(String(stdout));
           }
@@ -99,13 +99,13 @@ export class LlmHostProbe {
       return { ok: false, present: true, error: String(err.message || err) };
     }
     const trimmed = String(out).trim();
-    if (trimmed === LLMHOST_MISSING || trimmed === "") {
+    if (trimmed === LLMMGR_MISSING || trimmed === "") {
       return { ok: true, present: false };
     }
     try {
       return { ok: true, present: true, status: JSON.parse(trimmed) };
     } catch {
-      return { ok: false, present: true, error: "unparseable llm-model status output" };
+      return { ok: false, present: true, error: "unparseable llm-mgr status output" };
     }
   }
 
@@ -116,7 +116,7 @@ export class LlmHostProbe {
     argv.push("-n", String(clampLines(lines, 200, 2000)));
     try {
       const out = await this._run(argv, LOG_TIMEOUT_MS);
-      if (String(out).trim() === LLMHOST_MISSING) {
+      if (String(out).trim() === LLMMGR_MISSING) {
         return { ok: true, present: false };
       }
       return { ok: true, present: true, text: String(out) };
@@ -149,9 +149,9 @@ export class LlmHostProbe {
       };
     }
     const trimmed = String(out).trim();
-    if (trimmed === LLMHOST_MISSING) return { ok: true, present: false };
+    if (trimmed === LLMMGR_MISSING) return { ok: true, present: false };
     if (/unrecognized arguments/.test(trimmed) || /invalid choice/.test(trimmed)) {
-      return { ok: false, cliTooOld: true, error: "llm-model has no crash-logs" };
+      return { ok: false, cliTooOld: true, error: "llm-mgr has no crash-logs" };
     }
     try {
       const files = JSON.parse(trimmed);
@@ -185,7 +185,7 @@ export class LlmHostProbe {
       return { ok: false, error: String(err.message || err) };
     }
     const trimmed = String(out).trim();
-    if (trimmed === LLMHOST_MISSING) return { ok: true, present: false };
+    if (trimmed === LLMMGR_MISSING) return { ok: true, present: false };
     try {
       const parsed = JSON.parse(trimmed);
       if (!parsed || !Array.isArray(parsed.lines)) {
@@ -199,6 +199,6 @@ export class LlmHostProbe {
 }
 
 /** Convenience wrapper: one-shot probe for route handlers. */
-export function llmHostProbeFor(spark) {
-  return new LlmHostProbe(spark);
+export function llmMgrProbeFor(spark) {
+  return new LlmMgrProbe(spark);
 }

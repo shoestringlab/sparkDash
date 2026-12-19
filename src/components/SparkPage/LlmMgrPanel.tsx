@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
 import { Panel } from "../ui/Panel";
 import {
-  fetchLlmHostAction,
-  fetchLlmHostCrashLogTail,
-  fetchLlmHostCrashLogs,
-  fetchLlmHostLogs,
-  fetchLlmHostProfiles,
-  fetchLlmHostStatus,
-  startLlmHostAction,
-  type LlmHostActionJob,
-  type LlmHostProfile,
-  type LlmHostStatus,
-} from "../../api/llmHostClient";
+  fetchLlmMgrAction,
+  fetchLlmMgrCrashLogTail,
+  fetchLlmMgrCrashLogs,
+  fetchLlmMgrLogs,
+  fetchLlmMgrProfiles,
+  fetchLlmMgrStatus,
+  startLlmMgrAction,
+  type LlmMgrActionJob,
+  type LlmMgrProfile,
+  type LlmMgrStatus,
+} from "../../api/llmMgrClient";
 
-interface LlmHostPanelProps {
+interface LlmMgrPanelProps {
   sparkId: string;
   className?: string;
 }
@@ -46,14 +46,14 @@ function mtimeLabel(mtime?: number): string {
 }
 
 /**
- * llm-host panel — what the /opt/llm-host subsystem on this Spark is serving
+ * llm-mgr panel — what the /opt/llm-mgr subsystem on this Spark is serving
  * (loaded profile, engine readiness, cluster node health) plus the unit
  * journal and the per-rank crash logs a cluster launcher leaves behind.
  * Read-only by design: model switching stays an operator action on the box.
  * Everything loads on demand — nothing here polls.
  */
-export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
-  const [status, setStatus] = useState<LlmHostStatus | null>(null);
+export function LlmMgrPanel({ sparkId, className }: LlmMgrPanelProps) {
+  const [status, setStatus] = useState<LlmMgrStatus | null>(null);
   const [present, setPresent] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -63,7 +63,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetchLlmHostStatus(sparkId);
+      const res = await fetchLlmMgrStatus(sparkId);
       setPresent(res.present ?? false);
       setStatus(res.status ?? null);
       setError(res.ok ? null : res.error || "probe failed");
@@ -84,7 +84,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetchLlmHostLogs(sparkId, { profile, lines: 300 });
+      const res = await fetchLlmMgrLogs(sparkId, { profile, lines: 300 });
       if (!res.ok) throw new Error(res.error || "log fetch failed");
       setView({ kind: "journal", text: res.text ?? "" });
     } catch (err) {
@@ -102,10 +102,10 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetchLlmHostCrashLogs(sparkId, { profile, lines: 50 });
+      const res = await fetchLlmMgrCrashLogs(sparkId, { profile, lines: 50 });
       if (!res.ok) throw new Error(res.error || "crash-log fetch failed");
       if (res.cliTooOld) {
-        throw new Error("llm-host on this Spark has no crash-logs — upgrade llm-host");
+        throw new Error("llm-mgr on this Spark has no crash-logs — upgrade llm-mgr");
       }
       const entries: CrashLogEntry[] = (res.nodes ?? []).flatMap((n) =>
         (n.files ?? []).map((f) => ({ node: n.node, file: f.file, bytes: f.bytes }))
@@ -123,7 +123,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
       setBusy(true);
       setError(null);
       try {
-        const res = await fetchLlmHostCrashLogTail(sparkId, {
+        const res = await fetchLlmMgrCrashLogTail(sparkId, {
           profile,
           node: node ?? undefined,
           file,
@@ -146,9 +146,9 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
   );
 
   // ── Process management (Tier 2): switch/start/stop ──────────────────────
-  const [action, setAction] = useState<LlmHostActionJob | null>(null);
+  const [action, setAction] = useState<LlmMgrActionJob | null>(null);
   const [manageMode, setManageMode] = useState<"none" | "switch" | "start">("none");
-  const [profiles, setProfiles] = useState<LlmHostProfile[] | null>(null);
+  const [profiles, setProfiles] = useState<LlmMgrProfile[] | null>(null);
   const [pickedProfile, setPickedProfile] = useState("");
   const [confirmStop, setConfirmStop] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
@@ -160,7 +160,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
 
   const pollAction = useCallback(async () => {
     try {
-      const res = await fetchLlmHostAction(sparkId);
+      const res = await fetchLlmMgrAction(sparkId);
       const job = res.job ?? null;
       setAction(job);
       if (job && job.state !== "running") {
@@ -183,7 +183,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
     setConfirmStop(false);
     setProfiles(null);
     try {
-      const res = await fetchLlmHostProfiles(sparkId);
+      const res = await fetchLlmMgrProfiles(sparkId);
       if (!res.ok) throw new Error(res.error || "profile list failed");
       setProfiles(res.profiles ?? []);
     } catch (err) {
@@ -197,7 +197,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
       setActionBusy(true);
       setError(null);
       try {
-        const res = await startLlmHostAction(sparkId, body);
+        const res = await startLlmMgrAction(sparkId, body);
         setAction(res.job);
         setManageMode("none");
         setConfirmStop(false);
@@ -220,7 +220,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
 
   return (
     <Panel
-      title="LLM Host"
+      title="LLM Manager"
       accent={!present || (!ready && present === true)}
       className={className}
       actions={
@@ -236,7 +236,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
     >
       {present === false && (
         <p className="text-xs text-muted">
-          No llm-host subsystem on this Spark (/opt/llm-host/llm-model not found).
+          No llm-mgr subsystem on this Spark (/opt/llm-mgr/llm-mgr not found).
         </p>
       )}
       {present === null && <p className="text-xs text-muted">Probing…</p>}
@@ -299,7 +299,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
           {crosscheck === "MISMATCH" && (
             <p className="rounded-md border border-danger/40 bg-danger/10 px-3 py-2 text-[11px]">
               MISMATCH: the descriptor and the engine disagree — something was
-              started out of band (llm-model doctor).
+              started out of band (llm-mgr doctor).
             </p>
           )}
           <div className="flex items-center gap-2">
@@ -470,7 +470,7 @@ export function LlmHostPanel({ sparkId, className }: LlmHostPanelProps) {
                     >
                       <input
                         type="radio"
-                        name="llmhost-profile"
+                        name="llmmgr-profile"
                         checked={pickedProfile === p.profile}
                         onChange={() => setPickedProfile(p.profile)}
                       />
