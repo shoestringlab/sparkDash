@@ -37,6 +37,25 @@ function spark1() {
   return spark;
 }
 
+/** specter-strix-halo as observed live: an AMD APU whose 1 GB VRAM carve-out sits in a 124 GB pool. */
+function apuHost() {
+  const spark = makeSpark("apu");
+  Object.assign(spark, { kind: "host" });
+  spark.metrics.gpu!.vram = { used: 152, total: 1_024, available: 872, percentage: 15 };
+  spark.metrics.unifiedMemory = {
+    memoryModel: "unified",
+    total: 127_429,
+    gpuUsed: 0,
+    cpuUsed: 47_109,
+    used: 47_109,
+    available: 80_320,
+    percentage: 37,
+    oomRisk: null,
+    bandwidth: { current: 0, peak: 400 },
+  };
+  return spark;
+}
+
 /** spark-2 as observed live: a worker whose python3 rank holds 97.6 GB. */
 function workerOf(headId: string) {
   const spark = makeSpark("spark-2");
@@ -68,12 +87,9 @@ describe("Overview VRAM bar", () => {
     const headroom = bar.querySelector<HTMLElement>("[data-headroom]")!;
     expect(headroom.textContent).toBe("7.2 GB free");
     expect(headroom.className).toContain("text-warning");
-    // No legend on the card — the tooltip carries it.
-    expect(bar.querySelector("[data-legend]")).toBeNull();
-    // Available mini-stat agrees with the header (was red under 16 GB → amber now).
-    const avail = availableStat(card)!;
-    expect(avail.textContent).toBe("7.2 GB");
-    expect(avail.className).toContain("text-warning");
+    // The legend names each colour; the header already carries the free figure.
+    expect(bar.querySelector("[data-legend]")?.textContent).toContain("Model");
+    expect(availableStat(card)).toBeUndefined();
   });
 
   it("judges the RTX host by discrete headroom: 3.2 GB free is fine", () => {
@@ -85,7 +101,6 @@ describe("Overview VRAM bar", () => {
       Array.from(bar.querySelectorAll<HTMLElement>("[data-segment]")).map((s) => s.dataset.segment),
     ).toEqual(["engine", "other"]);
     expect(bar.querySelector("[data-headroom]")?.className).toContain("text-text");
-    expect(availableStat(card)?.className).toContain("text-text");
   });
 
   it("draws one GPU segment when no LLM endpoint is online", () => {
@@ -98,7 +113,9 @@ describe("Overview VRAM bar", () => {
     const { container } = render(<OverviewPage sparks={[spark1(), workerOf("spark-1")]} />);
     const bar = cards(container)[1].querySelector<HTMLElement>("[data-vram-breakdown]")!;
     expect(bar.querySelector('[data-segment="engine"]')).not.toBeNull();
-    expect(bar.querySelector('[role="tooltip"]')?.textContent).toContain("KV in use 5%");
+    // TensorFold's ratio is one stream's share of its own window, so it is not shown as pool fill;
+    // other backends keep it.
+    expect(bar.querySelector('[role="tooltip"]')?.textContent).toContain("KV in use not reported by TensorFold");
   });
 
   it("keeps a worker's GPU as one segment when its head is offline", () => {
@@ -109,37 +126,33 @@ describe("Overview VRAM bar", () => {
     expect(bar.querySelector('[data-segment="gpu"]')).not.toBeNull();
   });
 
-  it("with the setting off, renders exactly today's single threshold bar and Available tone", () => {
+  it("with the setting off, renders the single threshold bar", () => {
     const { container } = render(<OverviewPage sparks={[spark1()]} showVramBreakdown={false} />);
     const card = cards(container)[0];
     expect(card.querySelector("[data-vram-breakdown]")).toBeNull();
     expect(card.querySelector("[data-segment]")).toBeNull();
 
-    // The card's first bar block is byte-for-byte the MetricBar main renders.
-    const expected = render(
-      <MetricBar label="VRAM" value={101_008} max={124_610} color="bg-accent" caption="98.6 / 121.7 GB" />,
-    ).container.firstElementChild!.outerHTML;
-    const vramBlock = Array.from(card.querySelectorAll("span"))
-      .find((s) => s.textContent === "VRAM")!
-      .closest(".space-y-1")!;
-    expect(vramBlock.outerHTML).toBe(expected);
-    expect(vramBlock.querySelector(".metric-bar-fill")?.className).toContain("bg-warning"); // 81%
-
-    // Old Available rule: < 16384 MB warning, < 4096 danger.
-    const avail = availableStat(card)!;
-    expect(avail.textContent).toBe("7.2 GB");
-    expect(avail.className).toContain("text-warning");
+    const bar = card.querySelector<HTMLElement>('[role="progressbar"][aria-label="VRAM"]')!;
+    expect(bar.getAttribute("aria-valuenow")).toBe("81");
+    // Plain Available line, no headroom tone.
+    expect(availableStat(card)!.textContent).toBe("7.2 GB");
   });
 
-  it("with the setting off, the RTX host keeps its red bar and red Available", () => {
+  it("with the setting off, an APU host reads the unified pool, not the VRAM carve-out", () => {
+    const { container } = render(<OverviewPage sparks={[apuHost()]} showVramBreakdown={false} />);
+    const card = cards(container)[0];
+    const bar = card.querySelector<HTMLElement>('[role="progressbar"][aria-label="Unified memory"]')!;
+    expect(bar.getAttribute("aria-valuenow")).toBe("37");
+    // The 1 GB carve-out and a duplicate RAM bar must not render beside the pool bar.
+    expect(card.querySelector('[role="progressbar"][aria-label="VRAM"]')).toBeNull();
+    expect(card.querySelector('[role="progressbar"][aria-label="RAM"]')).toBeNull();
+  });
+
+  it("with the setting off, the RTX host keeps its red bar", () => {
     const { container } = render(<OverviewPage sparks={[rtxHost()]} showVramBreakdown={false} />);
     const card = cards(container)[0];
     expect(card.querySelector("[data-vram-breakdown]")).toBeNull();
-    const fill = Array.from(card.querySelectorAll("span"))
-      .find((s) => s.textContent === "VRAM")!
-      .closest(".space-y-1")!
-      .querySelector(".metric-bar-fill");
-    expect(fill?.className).toContain("bg-danger");
-    expect(availableStat(card)?.className).toContain("text-danger");
+    const fill = card.querySelector<HTMLElement>('[role="progressbar"][aria-label="VRAM"] > i')!;
+    expect(fill.getAttribute("style")).toContain("var(--color-danger)");
   });
 });

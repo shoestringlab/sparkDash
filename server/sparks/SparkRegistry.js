@@ -1,8 +1,10 @@
 import fs from "fs";
 import { SPARKS_JSON_PATH, LLM_PORT } from "../config.js";
 import { loadSecrets, saveSecrets } from "../secretsStore.js";
-import { atomicWrite } from "../util/atomicWrite.js";
-import { isValidSparkId } from "../validate.js";
+import { atomicWrite, quarantineCorrupt } from "../util/atomicWrite.js";
+import { isValidSparkId, normalizeSshPort, NAS_UPS_NAME_RE } from "../validate.js";
+import { NAS_DEFAULTS } from "../collectors/NasProbe.js";
+import { llmProbeHost } from "../collectors/llmHost.js";
 
 /**
  * SparkRegistry — loads, persists, and emits change events for the Spark list.
@@ -14,6 +16,59 @@ import { isValidSparkId } from "../validate.js";
  *  - Held in memory for SSH collectors / LLM probes
  *  - Encrypted at rest in config/sparks-secrets.json (survives Docker restart)
  */
+/**
+ * Normalize the optional Mac agent endpoint. `null` (or a block with nothing
+ * usable in it) keeps the SSH transport for a mac unit.
+ * @param {unknown} value
+ */
+export function normalizeMacAgent(value) {
+  if (!value || typeof value !== "object") return null;
+  const row = /** @type {Record<string, unknown>} */ (value);
+  const url = String(row.url || "").trim();
+  const host = String(row.host || "").trim();
+  const port = Number.parseInt(String(row.port ?? ""), 10);
+  const usablePort = Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+  if (!url && !host && !usablePort) return null;
+  const controlPort = Number(row.controlPort);
+  return { url: url || null, host: host || null, port: usablePort,
+    ...(Number.isInteger(controlPort) && controlPort > 0 && controlPort <= 65535 ? { controlPort } : {}) };
+}
+
+/**
+ * Normalize per-unit NAS options (kind "nas"). Missing or out-of-range values
+ * fall back to NAS_DEFAULTS; thresholds keep warn below critical.
+ * @param {unknown} value
+ */
+export function normalizeNasOptions(value) {
+  const row = value && typeof value === "object" ? /** @type {Record<string, unknown>} */ (value) : {};
+  const int = (v, lo, hi, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= lo && n <= hi ? Math.round(n) : fallback;
+  };
+  const d = NAS_DEFAULTS;
+  const upsName = typeof row.upsName === "string" ? row.upsName.trim() : "";
+  const pair = (warnKey, critKey, lo, hi) => {
+    let warn = int(row[warnKey], lo, hi, d[warnKey]);
+    let crit = int(row[critKey], lo, hi, d[critKey]);
+    if (warn >= crit) [warn, crit] = [d[warnKey], d[critKey]];
+    return [warn, crit];
+  };
+  const [hddWarnC, hddCriticalC] = pair("hddWarnC", "hddCriticalC", 30, 80);
+  const [ssdWarnC, ssdCriticalC] = pair("ssdWarnC", "ssdCriticalC", 40, 100);
+  return {
+    // null = no per-unit override: the POLL_INTERVAL_DRIVES default applies.
+    drivePollSeconds: int(row.drivePollSeconds, 15, 3600, null),
+    smartctl: row.smartctl !== false,
+    upsMonitoring: row.upsMonitoring !== false,
+    upsName: upsName && NAS_UPS_NAME_RE.test(upsName) ? upsName : null,
+    hddWarnC,
+    hddCriticalC,
+    ssdWarnC,
+    ssdCriticalC,
+    ssdLifeWarnPct: int(row.ssdLifeWarnPct, 1, 50, d.ssdLifeWarnPct),
+  };
+}
+
 export class SparkRegistry {
   constructor() {
     this._sparks = [];
@@ -37,6 +92,11 @@ export class SparkRegistry {
 
   get sparkIds() {
     return this._sparks.map((s) => s.id);
+  }
+
+  /** Units that count toward fleet energy: a NAS has no measured or modelled power. */
+  get energySparkIds() {
+    return this._sparks.filter((s) => s.kind !== "nas").map((s) => s.id);
   }
 
   /** Find a Spark by ID (includes in-memory secrets if present). */
@@ -161,11 +221,25 @@ export class SparkRegistry {
     };
     const nextSparks = [...this._sparks];
     nextSparks[idx] = this._normalizeConfig(updated);
+    // Secrets belong to the host they were entered for. LLM keys also reach a
+    // remote unit's SSH host, through the bench tunnel.
+    const sshTarget = (s) => [s.isLocal, s.ssh.user, s.ssh.host || s.lanIp].join(" ");
+    const llmTarget = (s) => [llmProbeHost(s), !s.isLocal && (s.ssh.host || s.lanIp)].join(" ");
+    const prevPasswords = this._passwords;
+    const prevLlmApiKeys = this._llmApiKeys;
     this._save(nextSparks);
     try {
+      if (sshTarget(nextSparks[idx]) !== sshTarget(prev)) this._storePassword(id, "");
+      if (llmTarget(nextSparks[idx]) !== llmTarget(prev)) this.pruneLlmApiKeys(id, []);
       if (hasPasswordUpdate) this._storePassword(id, passwordUpdate);
     } catch (err) {
       this._save(this._sparks);
+      // The unit is back on its old host, so its secrets come back too.
+      if (this._passwords !== prevPasswords || this._llmApiKeys !== prevLlmApiKeys) {
+        this._saveSecrets(prevPasswords, prevLlmApiKeys);
+        this._passwords = prevPasswords;
+        this._llmApiKeys = prevLlmApiKeys;
+      }
       throw err;
     }
     this._sparks = nextSparks;
@@ -271,6 +345,7 @@ export class SparkRegistry {
         this._save();
       } else {
         console.error("[SparkRegistry] Failed to load sparks.json:", err.message);
+        if (err instanceof SyntaxError) quarantineCorrupt(SPARKS_JSON_PATH, "SparkRegistry", err);
         this._sparks = [];
       }
     }
@@ -388,6 +463,12 @@ export class SparkRegistry {
       .map((p) => parseInt(p, 10))
       .filter((n) => Number.isInteger(n) && n >= 1 && n <= 65535)
       .sort((a, b) => a - b);
+  }
+
+  /** The saved Bearer key for one LLM port (server-side use only; never returned by the API). */
+  getLlmApiKey(id, port) {
+    const key = this._llmApiKeys.get(id)?.[String(port)];
+    return key && String(key).trim() ? String(key) : null;
   }
 
   hasLlmApiKey(id, port) {
@@ -577,6 +658,8 @@ export class SparkRegistry {
       host: sshIn.host || "",
       user: sshIn.user || "root",
       auth: sshIn.auth === "pass" ? "pass" : "key",
+      /** TCP port for SSH. Missing or invalid values fall back to 22. */
+      port: normalizeSshPort(sshIn.port) ?? 22,
     };
     const llmPorts = this._normalizeLlmPorts(config.llmPorts ?? config.llmPort);
     const role = this._normalizeRole(config);
@@ -585,21 +668,37 @@ export class SparkRegistry {
     return {
       id: config.id,
       name: config.name || config.id,
-      /** Unit type: spark (DGX Spark) or host (dedicated GPU Linux box). */
-      kind: config.kind === "host" ? "host" : "spark",
+      /**
+       * Unit type: spark (DGX Spark), host (dedicated GPU Linux box),
+       * mac (Apple Silicon) or nas (GPU-less Linux NAS, read-only).
+       */
+      kind: config.kind === "mac" ? "mac" : config.kind === "nas" ? "nas" : config.kind === "host" || config.platform === "windows" ? "host" : "spark",
+      agent: config.kind === "mac" ? normalizeMacAgent(config.agent) : null,
+      /** NAS units only: survey cadence, smartctl/UPS switches and alert thresholds. */
+      nas: config.kind === "nas" ? normalizeNasOptions(config.nas) : null,
       /**
        * Optional OS platform override for SSH-collected units: "darwin" for
        * macOS hosts (Mac Studio etc.). Absent/"linux" keeps the existing
        * /proc-based collectors. See SystemCollector isMac.
        */
-      platform: config.platform === "darwin" ? "darwin" : "linux",
+      platform:
+        config.kind === "nas"
+          ? "linux"
+          : config.kind === "mac" || config.platform === "darwin" ? "darwin" : config.platform === "windows" ? "windows" : "linux",
       lanIp: config.lanIp || "",
+      /** Optional pinned HTTP target for LLM probes/actions; SSH still uses ssh.host. */
+      llmHost:
+        typeof config.llmHost === "string" && config.llmHost.trim()
+          ? config.llmHost.trim()
+          : null,
       cx7Ip: config.cx7Ip || null,
       /** Optional user override for Wake-on-LAN. Empty → use detectedMacAddress. */
       macAddress: config.macAddress || null,
       /** Last MAC seen on enP7s7 (auto; not set via public PATCH). */
       detectedMacAddress: config.detectedMacAddress || null,
-      isLocal: Boolean(config.isLocal),
+      // A Windows PC is always reached over SSH (the local collectors read /proc).
+      // A NAS is always read over SSH, like a Mac or a Windows PC.
+      isLocal: config.kind !== "mac" && config.kind !== "nas" && config.platform !== "windows" && Boolean(config.isLocal),
       ssh,
       llmPorts,
       role,
@@ -616,7 +715,12 @@ export class SparkRegistry {
        * Head always on; worker always off.
        */
       llmMonitoring:
-        role === "worker" ? false : role === "head" ? true : config.llmMonitoring !== false,
+        role === "worker"
+          ? false
+          : role === "head"
+            ? true
+            // A NAS is a read-only monitor by default; probing an LLM API on it is opt-in.
+            : config.kind === "nas" ? config.llmMonitoring === true : config.llmMonitoring !== false,
       /**
        * Probe local ComfyUI and show the ComfyUI card (default false; all roles).
        */
@@ -626,12 +730,25 @@ export class SparkRegistry {
       /**
        * Opt-in tailnet presence via `tailscale status --json` (default false).
        */
-      tailscaleMonitoring: Boolean(config.tailscaleMonitoring),
+      // Hermes and Tailnet probes are bash scripts; Windows units do not run them.
+      tailscaleMonitoring: config.platform !== "windows" && Boolean(config.tailscaleMonitoring),
       /**
        * Opt-in: Hermes Agent CLI is installed on this machine. When enabled,
        * the SparkMonitor checks for updates and allows one-click `hermes update`.
        */
-      hermesMonitoring: Boolean(config.hermesMonitoring),
+      hermesMonitoring: config.platform !== "windows" && Boolean(config.hermesMonitoring),
+      /**
+       * Opt-in display-carveout card (default false): what spark-attic does
+       * with a GB10's display carveout and how much of it is lent. The
+       * carveout is a DGX Spark one, so Linux Sparks only.
+       */
+      atticMonitoring:
+        config.kind !== "host" &&
+        config.kind !== "mac" &&
+        config.kind !== "nas" &&
+        config.platform !== "windows" &&
+        config.platform !== "darwin" &&
+        Boolean(config.atticMonitoring),
       disabledDevices: Array.isArray(config.disabledDevices) ? config.disabledDevices : [],
       disabledInterfaces: Array.isArray(config.disabledInterfaces) ? config.disabledInterfaces : [],
       storagePollDisabled: Boolean(config.storagePollDisabled),
@@ -647,6 +764,8 @@ export class SparkRegistry {
 
   /** Normalize role; legacy workerNode=true → worker. */
   _normalizeRole(config) {
+    // A NAS is never part of a Spark cluster.
+    if (config?.kind === "nas") return "standalone";
     const coerced = this._coerceRole(config?.role);
     if (coerced) return coerced;
     return config?.workerNode ? "worker" : "standalone";

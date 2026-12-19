@@ -1,5 +1,6 @@
 import type { RamMetrics } from "../../api/types";
-import { Sparkline } from "../ui/Sparkline";
+import { useTranslation } from "react-i18next";
+import { TrendLine } from "../ui/TrendLine";
 import { Panel } from "../ui/Panel";
 import { MemoryIcon } from "../ui/icons";
 import { MetricBar } from "../ui/MetricBar";
@@ -18,6 +19,7 @@ interface RamPanelProps {
  * dedicated CPU panel.
  */
 export function RamPanel({ ram, sparkId, className }: RamPanelProps) {
+  const { t } = useTranslation("spark");
   const history = useMetricsHistoryTail(sparkId, "ram.percentage");
   const used = ram?.used ?? 0;
   const total = ram?.total ?? 0;
@@ -25,15 +27,16 @@ export function RamPanel({ ram, sparkId, className }: RamPanelProps) {
 
   return (
     <Panel
-      title="RAM"
+      title={t("ram.title")}
       icon={<MemoryIcon />}
       className={`panel-ram ${className ?? ""}`}
-      bodyClassName="space-y-3"
+      bodyClassName="sp-stack"
     >
       {total > 0 ? (
         <>
           <MetricBar
-            label="RAM"
+            label={t("ram.title")}
+            color="bg-info"
             value={used}
             max={total}
             caption={
@@ -43,19 +46,20 @@ export function RamPanel({ ram, sparkId, className }: RamPanelProps) {
             }
           />
           {history.length > 0 && (
-            <div className="flex items-center justify-between text-sm">
-              <span className="text-muted">Usage</span>
-              <div className="flex items-center gap-3">
-                <Sparkline data={history} color="var(--color-accent)" width={180} />
-                <span className="font-tabular text-sm font-semibold text-text">{percentage}%</span>
+            <div className="sp-metric">
+              <span className="eyebrow">{t("ram.usage")}</span>
+              <div className="big-num sp-big-md">
+                {percentage}
+                <small>%</small>
               </div>
+              <TrendLine data={history} height={36} color="var(--color-info)" min={0} max={100} />
             </div>
           )}
         </>
       ) : (
-        <div className="flex justify-between text-xs">
-          <span className="text-muted">RAM</span>
-          <span className="font-tabular text-text">—</span>
+        <div className="sp-row">
+          <span className="text-muted">{t("ram.title")}</span>
+          <span className="mono text-text">—</span>
         </div>
       )}
     </Panel>

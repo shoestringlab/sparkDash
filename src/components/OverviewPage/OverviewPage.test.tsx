@@ -34,7 +34,11 @@ function host(overrides: { cpuTemp?: number; kind?: "spark" | "host" } = {}): Sp
 
 /** Bar labels in render order. */
 function barLabels(container: HTMLElement): string[] {
-  return [...container.querySelectorAll(".space-y-1 > div:first-child > span:first-child")].map(
+  return [
+    ...container.querySelectorAll(
+      ".ov-lbl > span:first-child, .space-y-1 > div:first-child > span:first-child"
+    ),
+  ].map(
     (el) => el.textContent ?? ""
   );
 }
@@ -42,13 +46,13 @@ function barLabels(container: HTMLElement): string[] {
 describe("Overview card", () => {
   it("names each bar for what it measures", () => {
     const { container } = render(<OverviewPage sparks={[host({ cpuTemp: 51 })]} />);
-    expect(barLabels(container)).toEqual(["VRAM", "RAM", "GPU temp", "CPU temp", "GPU util"]);
+    expect(barLabels(container)).toEqual(["VRAM", "GPU", "RAM", "GPU temp", "GPU power", "CPU temp"]);
   });
 
   it("calls the temperature bar GPU temp even without a CPU sensor", () => {
     // A GB10 has no CPU package sensor; this used to read "Temperature".
     const { container } = render(<OverviewPage sparks={[host({ kind: "spark" })]} />);
-    expect(barLabels(container)).toEqual(["VRAM", "GPU temp", "GPU util"]);
+    expect(barLabels(container)).toEqual(["VRAM", "GPU", "GPU temp", "GPU power"]);
   });
 
   it("fits a 1.8 TB root disk in the Storage mini-stat", () => {
@@ -61,7 +65,48 @@ describe("Overview card", () => {
 
   it("calls SGLang by its name", () => {
     const { container } = render(<OverviewPage sparks={[host()]} />);
-    expect(container.textContent).toContain("SGLang");
-    expect(container.textContent).not.toContain("sgLang");
+    // The engine name rides in the model row's tooltip.
+    expect(container.querySelector('[title*="SGLang"]')).not.toBeNull();
+    expect(container.innerHTML).not.toContain("sgLang");
+  });
+});
+
+describe("Overview panels can be hidden", () => {
+  const tileLabels = (c: HTMLElement) => [...c.querySelectorAll(".ov-kpi .eyebrow")].map((e) => e.textContent);
+
+  it("shows the four tiles, the cards and Recent activity by default", () => {
+    const { container } = render(<OverviewPage sparks={[host()]} />);
+    expect(tileLabels(container)).toEqual(["Fleet decode", "Fleet power", "Memory in use", "Online"]);
+    expect(container.querySelector('[aria-label="Recent activity"]')).not.toBeNull();
+    expect(container.textContent).not.toContain("Inference activity");
+  });
+
+  it("counts hidden cluster workers in Fleet power", () => {
+    const head = { ...host({ kind: "spark" }), id: "head", role: "head" } as SparkSnapshot;
+    const worker = { ...host({ kind: "spark" }), id: "worker", role: "worker" } as SparkSnapshot;
+    const { container } = render(<OverviewPage sparks={[head, worker]} hideWorkers />);
+    const power = [...container.querySelectorAll(".ov-kpi")].find((k) => k.textContent?.includes("Fleet power"));
+    expect(power?.querySelector(".big-num")?.textContent).toContain("160");
+  });
+
+  it("hides single tiles and sizes the row to the rest", () => {
+    const { container } = render(<OverviewPage sparks={[host()]} kpis={{ decode: false, memory: false }} />);
+    expect(tileLabels(container)).toEqual(["Fleet power", "Online"]);
+    expect(container.querySelector(".ov-kpis")?.getAttribute("data-count")).toBe("2");
+  });
+
+  it("drops the whole tile row when every tile is hidden", () => {
+    const { container } = render(
+      <OverviewPage sparks={[host()]} kpis={{ decode: false, power: false, memory: false, tokens: false }} />
+    );
+    expect(container.querySelector(".ov-kpis")).toBeNull();
+  });
+
+  it("hides Recent activity, and the side column when nothing is left in it", () => {
+    const { container } = render(
+      <OverviewPage sparks={[host()]} showActivityFeed={false} showFleetEnergy={false} showLlmTokenTotals={false} />
+    );
+    expect(container.querySelector('[aria-label="Recent activity"]')).toBeNull();
+    expect(container.querySelector(".ov-side")).toBeNull();
   });
 });

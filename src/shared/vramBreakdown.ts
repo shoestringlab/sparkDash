@@ -1,6 +1,7 @@
 import { resolveSparkRole } from "../api/sparkRole";
 import type { LlmMetrics, SparkRole } from "../api/types";
 import { backendLabel } from "./llmBackends.js";
+import { makeHeadResolver, usableHead, type HeadResolver } from "./sparkHead";
 
 /**
  * GPU memory broken down by what holds it, and judged by how much is left.
@@ -14,7 +15,7 @@ import { backendLabel } from "./llmBackends.js";
  * whether the next allocation fails or the OOM killer runs.
  */
 
-/** GB10 shares one pool between CPU and GPU; a discrete card has its own VRAM. */
+/** GB10 and Apple silicon share one pool between CPU and GPU; a discrete card has its own VRAM. */
 export type MemoryModel = "unified" | "discrete";
 
 export type HeadroomTone = "ok" | "low" | "critical";
@@ -34,8 +35,19 @@ export const HEADROOM_THRESHOLDS_MB: Readonly<
 /** The engine's own KV pool is nearly full at this fill: requests queue or get preempted. */
 export const KV_NEARLY_FULL = 0.9;
 
-export function memoryModelFor(kind: string | null | undefined): MemoryModel {
-  return kind === "host" ? "discrete" : "unified";
+/**
+ * A Spark's memory is unified; so is a Mac host's (Apple silicon) and an APU host,
+ * whose server-side probe marks `unifiedMemory.memoryModel`. Other hosts have a
+ * discrete card.
+ */
+export function memoryModelFor(
+  kind: string | null | undefined,
+  platform?: string | null,
+  unifiedMemory?: Pick<UnifiedMemoryLike, "memoryModel"> | null,
+): MemoryModel {
+  const explicit = unifiedMemory?.memoryModel;
+  if (explicit === "unified" || explicit === "discrete") return explicit;
+  return kind === "host" && platform !== "darwin" ? "discrete" : "unified";
 }
 
 /** Classify free memory (MB) against the thresholds for this memory model. */
@@ -66,6 +78,7 @@ export function headroomTextClass(tone: HeadroomTone): string {
 export interface ServingUnitLike {
   id: string;
   kind?: string | null;
+  platform?: string | null;
   online?: boolean | null;
   role?: SparkRole | string | null;
   workerNode?: boolean | null;
@@ -82,16 +95,15 @@ function availableEndpoints(unit: ServingUnitLike | undefined): Endpoint[] {
   return Array.isArray(llm) ? llm.filter((l) => l?.available) : [];
 }
 
-/** The unit whose LLM API speaks for this unit's GPU: itself, or a worker's head. */
+/** The unit whose LLM API speaks for this unit's GPU: itself, or a worker's online head. */
 function servingSource(
   unit: ServingUnitLike,
   fleet: readonly ServingUnitLike[] | null | undefined,
+  resolveHead?: HeadResolver<ServingUnitLike>,
 ): ServingUnitLike | null {
   if (resolveSparkRole(unit) !== "worker") return unit;
-  const headId = unit.workerHeadId;
-  if (!headId || !Array.isArray(fleet)) return null;
-  const head = fleet.find((s) => s.id === headId);
-  return head && head.online !== false ? head : null;
+  if (!Array.isArray(fleet)) return null;
+  return usableHead((resolveHead ?? makeHeadResolver(fleet))(unit));
 }
 
 /**
@@ -104,8 +116,9 @@ function servingSource(
 export function isLlmServing(
   unit: ServingUnitLike,
   fleet: readonly ServingUnitLike[] | null | undefined,
+  resolveHead?: HeadResolver<ServingUnitLike>,
 ): boolean {
-  return availableEndpoints(servingSource(unit, fleet) ?? undefined).length > 0;
+  return availableEndpoints(servingSource(unit, fleet, resolveHead) ?? undefined).length > 0;
 }
 
 /**
@@ -117,8 +130,9 @@ export function isLlmServing(
 export function servingEndpoint(
   unit: ServingUnitLike,
   fleet: readonly ServingUnitLike[] | null | undefined,
+  resolveHead?: HeadResolver<ServingUnitLike>,
 ): Endpoint | null {
-  const live = availableEndpoints(servingSource(unit, fleet) ?? undefined);
+  const live = availableEndpoints(servingSource(unit, fleet, resolveHead) ?? undefined);
   return live.length === 1 ? live[0] : null;
 }
 
@@ -142,12 +156,16 @@ export interface UnifiedMemoryLike {
   gpuUsed: number;
   cpuUsed: number;
   available: number;
+  /** Server-side classification: an APU/iGPU shares the system pool. */
+  memoryModel?: MemoryModel;
 }
 
 export interface VramLike {
   used: number;
   total: number;
   available: number;
+  /** Shared/GTT GPU memory spilled beyond a dedicated BIOS carveout (MB), when reported. */
+  sharedUsed?: number | null;
 }
 
 /** What a breakdown needs beyond the GPU numbers: computed once per unit. */
@@ -163,13 +181,15 @@ export interface VramBreakdownContext {
 export function vramContextFor(
   unit: ServingUnitLike & { metrics?: { unifiedMemory?: UnifiedMemoryLike | null } | null },
   fleet: readonly ServingUnitLike[] | null | undefined,
+  /** Pass `makeHeadResolver(fleet)` when building contexts for a whole fleet (avoids rescans). */
+  resolveHead?: HeadResolver<ServingUnitLike>,
 ): VramBreakdownContext {
-  const model = memoryModelFor(unit.kind);
+  const model = memoryModelFor(unit.kind, unit.platform, unit.metrics?.unifiedMemory);
   return {
     model,
     unified: model === "unified" ? unit.metrics?.unifiedMemory ?? null : null,
-    serving: isLlmServing(unit, fleet),
-    endpoint: servingEndpoint(unit, fleet),
+    serving: isLlmServing(unit, fleet, resolveHead),
+    endpoint: servingEndpoint(unit, fleet, resolveHead),
   };
 }
 
@@ -208,6 +228,10 @@ export interface VramBreakdown {
 
 const finite = (n: unknown): number | null =>
   typeof n === "number" && Number.isFinite(n) ? n : null;
+
+function hasProcesses(processes: readonly GpuProcessLike[] | null | undefined): boolean {
+  return Array.isArray(processes) && processes.length > 0;
+}
 
 function largestProcess(processes: readonly GpuProcessLike[] | null | undefined) {
   if (!Array.isArray(processes)) return null;
@@ -255,8 +279,9 @@ export function computeVramBreakdown(
     if (totalMB <= 0) return null;
     gpuUsedMB = Math.max(0, finite(vram?.used) ?? 0);
     systemMB = null;
+    const hasSharedSpill = (finite(vram?.sharedUsed) ?? 0) > 0 && finite(vram?.available) != null;
     freeMB =
-      ctx.model === "unified"
+      ctx.model === "unified" || hasSharedSpill
         ? Math.max(0, finite(vram?.available) ?? totalMB - gpuUsedMB)
         : Math.max(0, totalMB - gpuUsedMB);
   }
@@ -265,17 +290,28 @@ export function computeVramBreakdown(
   const engine: VramEngineInfo | null = largest
     ? { name: largest.name, pid: largest.pid, mb: Math.min(largest.vramMB, gpuUsedMB) }
     : null;
+  // Serving, but no process list to name the engine (a worker's shard, a container): the
+  // GPU memory is still the model's, so colour it as such instead of as anonymous "GPU".
+  // When multiple models are resident on the endpoint without per-process attribution,
+  // keep the whole-pool bar labelled "GPU" rather than claiming it belongs to one model (#480).
+  const multiModelPool = (ctx.endpoint?.models?.length ?? 0) > 1;
+  const wholeGpuIsModel = ctx.serving && gpuUsedMB > 0 && !engine && !hasProcesses(processes) && !multiModelPool;
   const otherMB = Math.max(0, gpuUsedMB - (engine?.mb ?? 0));
 
   const segments: VramSegment[] = [];
   if (engine) segments.push({ key: "engine", mb: engine.mb });
   if (systemMB != null) segments.push({ key: "system", mb: systemMB });
-  segments.push({ key: engine ? "other" : "gpu", mb: otherMB });
+  segments.push({ key: engine ? "other" : wholeGpuIsModel ? "engine" : "gpu", mb: otherMB });
 
   const ep = engine ? ctx.endpoint ?? null : null;
+  // TensorFold's `kv_cache_usage_ratio` is one stream's share of its own window, not the shared
+  // pool's occupancy, so it is not pool fill: using it here would colour the legend and raise the
+  // "pool nearly full" verdict on a pool that is mostly free. The engine's own cache group
+  // (LlmCachePanel / cache history) carries the pool categories instead.
+  const reportsPoolUsage = ep != null && ep.backend !== "tensorfold";
   const kv: VramKvInfo | null = ep
     ? {
-        usage: finite(ep.kvCacheUsage),
+        usage: reportsPoolUsage ? finite(ep.kvCacheUsage) : null,
         poolGb: finite(ep.kvCacheGb),
         weightsGb: finite(ep.weightsGb),
         backend: backendLabel(ep.backend ?? null),
@@ -297,7 +333,7 @@ export function computeVramBreakdown(
 }
 
 export const SEGMENT_LABELS: Readonly<Record<VramSegmentKey, string>> = Object.freeze({
-  engine: "Engine",
+  engine: "Model",
   system: "System",
   other: "Other",
   gpu: "GPU",

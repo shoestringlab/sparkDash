@@ -1,14 +1,17 @@
+import { useTranslation } from "react-i18next";
 import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ReactNode } from "react";
 import { fetchHermesUpdates, updateHermes } from "../../api/client";
 import type { HermesUpdatesResponse } from "../../api/types";
 import { useModalPresence } from "../../hooks/useModalPresence";
+import { useOverlayClose } from "../../hooks/useOverlayClose";
 import {
   closeHermesUpdateDialog,
   useHermesUpdateDialog,
 } from "../../hooks/useHermesUpdateDialog";
-import { ExternalLinkIcon, RotateIcon } from "../ui/icons";
+import { ExternalLinkIcon, RotateIcon, XIcon } from "../ui/icons";
+import "../../styles/dialogs.css";
 
 function useEscape(enabled: boolean, onClose: () => void) {
   useEffect(() => {
@@ -80,7 +83,7 @@ function parseInline(text: string, keyBase: string): ReactNode[] {
   return nodes;
 }
 
-function ChangelogBody({ body }: { body: string }) {
+export function ChangelogBody({ body }: { body: string }) {
   const blocks = useMemo(() => {
     const out: ReactNode[] = [];
     const lines = body.replace(/\r\n?/g, "\n").slice(0, 40000).split("\n");
@@ -255,10 +258,11 @@ function ChangelogBody({ body }: { body: string }) {
 // ─── Dialog ──────────────────────────────────────────────────────────
 
 function PendingCommitsList({ upd }: { upd: HermesUpdatesResponse }) {
+  const { t } = useTranslation("hardware");
   const pending = upd.pending;
   const commits = pending?.commits ?? [];
   return (
-    <div className="max-h-[45vh] overflow-y-auto rounded-md border border-border bg-surface-elevated/40 p-3">
+    <div className="hermes-notes">
       <ul className="space-y-1.5">
         {commits.map((c) => (
           <li key={c.sha} className="flex items-start gap-2 text-xs leading-relaxed text-muted">
@@ -271,7 +275,7 @@ function PendingCommitsList({ upd }: { upd: HermesUpdatesResponse }) {
       </ul>
       {pending && pending.count > commits.length && (
         <p className="mt-2 text-[10px] text-muted">
-          …and {pending.count - commits.length} more (showing first {commits.length}).
+          {t("hermes.more", { remaining: pending.count - commits.length, shown: commits.length })}
         </p>
       )}
     </div>
@@ -279,9 +283,11 @@ function PendingCommitsList({ upd }: { upd: HermesUpdatesResponse }) {
 }
 
 export function HermesUpdateDialog() {
+  const { t } = useTranslation("hardware");
   const target = useHermesUpdateDialog();
   const open = target !== null;
   const { mounted, visible } = useModalPresence(open);
+  const overlayClose = useOverlayClose(() => closeHermesUpdateDialog());
   const [upd, setUpd] = useState<HermesUpdatesResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -343,14 +349,12 @@ export function HermesUpdateDialog() {
 
   if (!mounted) return null;
 
-  const targetName = upd?.release?.name || upd?.release?.tagName || "latest release";
+  const targetName = upd?.release?.name || upd?.release?.tagName || t("hermes.latest");
 
   return createPortal(
     <div
       className={`modal-overlay${visible ? " is-open" : ""}`}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) closeHermesUpdateDialog();
-      }}
+      {...overlayClose}
     >
       <div
         className="modal-sheet modal-sheet--wide"
@@ -358,29 +362,40 @@ export function HermesUpdateDialog() {
         aria-modal="true"
         aria-labelledby="hermes-update-dialog-title"
       >
-        <div className="modal-sheet__header" id="hermes-update-dialog-title">
-          <div className="flex items-center gap-2">
-            <RotateIcon className="h-4 w-4 shrink-0 text-accent" />
-            <span>Update Hermes Agent</span>
+        <div className="modal-sheet__header">
+          <div className="modal-sheet__heading">
+            <h2 className="modal-sheet__title" id="hermes-update-dialog-title">
+              <RotateIcon className="h-4 w-4 shrink-0 text-accent" />
+              {t("hermes.title")}
+            </h2>
+            <p className="modal-sheet__sub">
+              {target?.sparkName}
+              {target?.currentVersion ? t("hermes.installedSub", { version: target.currentVersion }) : ""}
+            </p>
           </div>
-          <p className="mt-1 text-[11px] font-normal text-muted">
-            {target?.sparkName}
-            {target?.currentVersion ? ` · installed v${target.currentVersion}` : ""}
-          </p>
+          <button
+            type="button"
+            className="modal-sheet__close"
+            onClick={closeHermesUpdateDialog}
+            disabled={updating}
+            aria-label={t("hermes.close")}
+          >
+            <XIcon className="h-4 w-4" />
+          </button>
         </div>
 
         <div className="modal-sheet__body">
           {loading && (
             <div className="flex items-center gap-2 text-xs text-muted">
               <RotateIcon className="h-3.5 w-3.5 animate-spin text-accent" />
-              Loading release notes…
+              {t("hermes.loading")}
             </div>
           )}
 
           {error && !loading && (
-            <div className="rounded-md border border-danger/35 bg-danger/10 px-3 py-2.5">
+            <div className="danger-box">
               <p className="text-[11px] font-medium text-danger">
-                Couldn't load the changelog. You can still update.
+                {t("hermes.failed")}
               </p>
               <p className="mt-1 break-words text-[11px] text-muted">{error}</p>
               <div className="mt-2 flex items-center gap-3">
@@ -397,9 +412,9 @@ export function HermesUpdateDialog() {
                       )
                       .finally(() => setLoading(false));
                   }}
-                  className="rounded-md border border-border bg-surface-elevated px-2.5 py-1 text-[11px] text-muted hover:bg-surface-hover hover:text-text"
+                  className="btn btn--sm"
                 >
-                  Retry
+                  {t("hermes.retry")}
                 </button>
                 <a
                   href="https://github.com/NousResearch/hermes-agent/releases"
@@ -407,7 +422,7 @@ export function HermesUpdateDialog() {
                   rel="noreferrer"
                   className="inline-flex items-center gap-1 text-[11px] text-accent hover:underline"
                 >
-                  Open releases page
+                  {t("hermes.releases")}
                   <ExternalLinkIcon className="h-3 w-3" />
                 </a>
               </div>
@@ -417,11 +432,11 @@ export function HermesUpdateDialog() {
           {upd && !loading && upd.view === "commits" && upd.pending?.commits?.length ? (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded bg-accent/15 px-1.5 py-0.5 font-tabular text-[11px] font-medium text-accent">
-                  {upd.pending.count} commit{upd.pending.count === 1 ? "" : "s"} behind main
+                <span className="tag tag--acc">
+                  {t("hermes.behind", { count: upd.pending.count })}
                 </span>
                 {upd.installedVersion && (
-                  <span className="text-[11px] text-muted">(installed v{upd.installedVersion})</span>
+                  <span className="text-[11px] text-muted">{t("hermes.installed", { version: upd.installedVersion })}</span>
                 )}
                 {upd.release && upd.release.semver && (
                   <a
@@ -429,17 +444,15 @@ export function HermesUpdateDialog() {
                     target="_blank"
                     rel="noreferrer"
                     className="ml-auto inline-flex items-center gap-1 text-[11px] text-accent hover:underline"
-                    title={`These commits are ahead of release v${upd.release.semver}`}
+                    title={t("hermes.ahead", { version: upd.release.semver })}
                   >
-                    View release notes (v{upd.release.semver})
+                    {t("hermes.releaseNotes", { version: upd.release.semver })}
                     <ExternalLinkIcon className="h-3 w-3" />
                   </a>
                 )}
               </div>
               <p className="text-[11px] leading-relaxed text-muted">
-                No tagged release covers these commits — updating pulls only these changes on
-                top of v{upd.installedVersion ?? "your install"}; the full release changelog
-                doesn't apply here.
+                {t("hermes.unreleased", { version: upd.installedVersion ?? t("hermes.yourInstall") })}
               </p>
               <PendingCommitsList upd={upd} />
             </div>
@@ -447,17 +460,16 @@ export function HermesUpdateDialog() {
             <div className="space-y-3">
               {upd.pending?.commits?.length ? (
                 <p className="text-[11px] text-muted">
-                  This update also includes {upd.pending.count} commit
-                  {upd.pending.count === 1 ? "" : "s"} on top of the release below.
+                  {t("hermes.also", { count: upd.pending.count })}
                 </p>
               ) : null}
               <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded bg-accent/15 px-1.5 py-0.5 font-tabular text-[11px] font-medium text-accent">
+                <span className="tag tag--acc">
                   {targetName}
                 </span>
                 {target?.currentVersion && (
                   <span className="text-[11px] text-muted">
-                    (installed v{target.currentVersion})
+                    {t("hermes.installed", { version: target.currentVersion })}
                   </span>
                 )}
                 {upd.release.publishedAt && (
@@ -470,27 +482,27 @@ export function HermesUpdateDialog() {
                   target="_blank"
                   rel="noreferrer"
                   className="ml-auto inline-flex items-center gap-1 text-[11px] text-accent hover:underline"
-                  title="View this release on GitHub"
+                  title={t("hermes.githubHint")}
                 >
-                  View on GitHub
+                  {t("hermes.github")}
                   <ExternalLinkIcon className="h-3 w-3" />
                 </a>
               </div>
-              <div className="max-h-[45vh] overflow-y-auto rounded-md border border-border bg-surface-elevated/40 p-3">
+              <div className="hermes-notes">
                 {upd.release.body ? (
                   <ChangelogBody body={upd.release.body} />
                 ) : (
-                  <p className="text-xs text-muted">No release notes provided for this version.</p>
+                  <p className="text-xs text-muted">{t("hermes.empty")}</p>
                 )}
               </div>
             </div>
           ) : upd && !loading ? (
-            <div className="rounded-md border border-danger/35 bg-danger/10 px-3 py-2.5">
+            <div className="danger-box">
               <p className="text-[11px] font-medium text-danger">
-                Couldn't determine what this update contains. You can still update.
+                {t("hermes.unknown")}
               </p>
               <p className="mt-1 break-words text-[11px] text-muted">
-                {upd.releaseError ?? "No release or commit information available."}
+                {upd.releaseError ?? t("hermes.missing")}
               </p>
             </div>
           ) : null}
@@ -498,31 +510,30 @@ export function HermesUpdateDialog() {
 
         <div className="modal-sheet__footer">
           <p className="text-[10px] text-muted">
-            Runs <code className="rounded bg-surface-elevated px-1 font-mono">hermes update</code> on{" "}
-            {target?.sparkName} via SSH.
+            {t("hermes.command", { name: target?.sparkName })}
           </p>
           <div className="modal-sheet__footer-actions">
             <button
               type="button"
               onClick={closeHermesUpdateDialog}
               disabled={updating}
-              className="rounded-md border border-border bg-surface-elevated px-3 py-1.5 text-xs text-muted transition-colors hover:bg-surface-hover hover:text-text disabled:opacity-50"
+              className="btn btn--ghost"
             >
-              Cancel
+              {t("hermes.cancel")}
             </button>
             <button
               type="button"
               onClick={() => void handleUpdateNow()}
               disabled={updating}
-              className="flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
+              className="btn btn--primary"
             >
               {updating ? (
                 <>
                   <RotateIcon className="h-3 w-3 animate-spin" />
-                  Updating…
+                  {t("hermes.updating")}
                 </>
               ) : (
-                "Update now"
+                t("hermes.now")
               )}
             </button>
           </div>

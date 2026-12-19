@@ -95,6 +95,33 @@ function pushHistory(key: string, value: number, at: number) {
   setHistoryTail(key, ring.tail(SPARKLINE_TAIL).map((sample) => sample.value));
 }
 
+/**
+ * Merge older samples (fetched from the server) in front of what this tab has collected, so a freshly
+ * opened page does not start empty. Only samples older than the first local one are added; live
+ * ingestion carries on from there.
+ */
+export function backfillHistory(sparkId: string, metric: string, older: readonly TimedSample[]): void {
+  if (older.length === 0) return;
+  const key = `${sparkId}:${metric}`;
+  const existing = history.get(key)?.toArray() ?? [];
+  const firstLocal = existing.length ? existing[0].at : Infinity;
+  const prefix = older.filter((s) => s.at < firstLocal).sort((a, b) => a.at - b.at);
+  if (prefix.length === 0) return;
+  const ring = new TimedRingBuffer(HISTORY_MAX);
+  let lastAt = -Infinity;
+  for (const s of [...prefix, ...existing]) {
+    if (s.at <= lastAt) continue;
+    ring.push(s);
+    lastAt = s.at;
+  }
+  history.set(key, ring);
+  const samples = ring.toArray();
+  historySamples.set(key, samples);
+  historyValues.set(key, samples.map((sample) => sample.value));
+  setHistoryTail(key, ring.tail(SPARKLINE_TAIL).map((sample) => sample.value));
+  notify();
+}
+
 function removeHistoryForSpark(sparkId: string) {
   const prefix = `${sparkId}:`;
   for (const key of history.keys()) {
@@ -117,20 +144,31 @@ export function ingestSnapshots(sparks: SparkSnapshot[], at = Date.now()): void 
     if (!s.online) continue; // don't record zero-samples for offline hosts
     const m = s.metrics;
     if (m.gpu) {
-      pushHistory(`${s.id}:gpu.usage`, m.gpu.usage, at);
-      pushHistory(`${s.id}:gpu.temp`, m.gpu.temperature, at);
+      if (m.gpu.metricAvailability?.usage !== false) pushHistory(`${s.id}:gpu.usage`, m.gpu.usage, at);
+      // Skip a missing or zero reading. A privileged Mac collector can supply a real one.
+      if (m.gpu.metricAvailability?.temperature !== false && m.gpu.temperature != null && m.gpu.temperature > 0) {
+        pushHistory(`${s.id}:gpu.temp`, m.gpu.temperature, at);
+      }
+      const draw = m.gpu.power?.draw;
+      const limit = m.gpu.power?.limit;
+      if (m.gpu.metricAvailability?.powerDraw !== false && m.gpu.metricAvailability?.powerLimit !== false && draw != null && limit != null && limit > 0) {
+        pushHistory(`${s.id}:gpu.powerPct`, Math.min(100, (draw / limit) * 100), at);
+      }
       // Per-card series for multi-GPU hosts (keyed by nvidia-smi index).
       if (Array.isArray(m.gpu.gpus) && m.gpu.gpus.length > 1) {
         for (const d of m.gpu.gpus) {
-          pushHistory(`${s.id}:gpu.${d.index}.usage`, d.usage, at);
-          pushHistory(`${s.id}:gpu.${d.index}.temp`, d.temperature, at);
+          if (d.metricAvailability?.usage !== false) pushHistory(`${s.id}:gpu.${d.index}.usage`, d.usage, at);
+          if (d.metricAvailability?.temperature !== false) pushHistory(`${s.id}:gpu.${d.index}.temp`, d.temperature, at);
+          if (d.metricAvailability?.powerDraw !== false && d.metricAvailability?.powerLimit !== false && d.power && d.power.limit > 0) {
+            pushHistory(`${s.id}:gpu.${d.index}.powerPct`, Math.min(100, (d.power.draw / d.power.limit) * 100), at);
+          }
         }
       }
     }
     if (m.cpu) {
-      pushHistory(`${s.id}:cpu.usage`, m.cpu.usage, at);
+      if (m.cpu.usageAvailable !== false) pushHistory(`${s.id}:cpu.usage`, m.cpu.usage, at);
       // Skip 0°C so a missing sensor does not draw a fake floor on the sparkline.
-      if (m.cpu.temperature > 0) {
+      if (m.cpu.temperature != null && m.cpu.temperature > 0) {
         pushHistory(`${s.id}:cpu.temp`, m.cpu.temperature, at);
       }
     }
@@ -144,8 +182,11 @@ export function ingestSnapshots(sparks: SparkSnapshot[], at = Date.now()): void 
         const llm = m.llm[i];
         const port = ports[i];
         const portKey = port != null ? `:${port}` : `:${i}`;
-        pushHistory(`${s.id}:llm${portKey}.tps`, llm.generationTps, at);
-        pushHistory(`${s.id}:llm${portKey}.prefill`, llm.prefillTps, at);
+        // An unreadable poll is a gap in the trend, not a dip to zero.
+        if (llm.measurementValid !== false) {
+          pushHistory(`${s.id}:llm${portKey}.tps`, llm.completedDecodeTps ?? llm.generationTps, at);
+          pushHistory(`${s.id}:llm${portKey}.prefill`, llm.completedPrefillTps ?? llm.prefillTps, at);
+        }
         // TTFT is sparse: vLLM reports live TTFT only while serving. It is NOT
         // index-aligned with the tick-dense series above — that is fine because
         // the ttft series feeds only the busy-sample average badge, never the

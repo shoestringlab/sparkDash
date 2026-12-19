@@ -62,6 +62,20 @@ function mappedIpv4(host) {
   return `${nums[6] >> 8}.${nums[6] & 255}.${nums[7] >> 8}.${nums[7] & 255}`;
 }
 
+/**
+ * The dotted quad a URL parser (and inet_aton, which ssh uses) reads a host as,
+ * or null when it is not a numeric IPv4 spelling. "2852039166", "0xa9fea9fe",
+ * "0251.0376.0251.0376" and "169.254.43518" are all 169.254.169.254.
+ */
+function canonicalIpv4(host) {
+  try {
+    const parsed = new URL(`http://${host}`).hostname;
+    return net.isIP(parsed) === 4 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function isForbiddenAddress(address) {
   const host = normalizedHost(address);
   const family = net.isIP(host);
@@ -77,7 +91,9 @@ export function isForbiddenAddress(address) {
     if (mapped) return isForbiddenAddress(mapped);
     return false;
   }
-  return false;
+  // Not a literal address as written, but it may still be one to the resolver.
+  const canonical = canonicalIpv4(host);
+  return canonical !== null && isForbiddenAddress(canonical);
 }
 
 /** Resolve an administrator-allowlisted target and reject unsafe DNS answers. */
@@ -115,6 +131,21 @@ export async function assertAllowedTarget(host, allowedHosts, { lookup = dns.loo
     throw err;
   }
   return resolved;
+}
+
+/**
+ * A connection lookup that returns only addresses already checked by the
+ * outbound-target policy, without asking DNS a second time.
+ * @param {string[]} addresses
+ */
+export function pinnedLookup(addresses) {
+  const entries = addresses.map((address) => ({ address, family: net.isIP(address) || 4 }));
+  return (_hostname, options, callback) => {
+    const cb = typeof options === "function" ? options : callback;
+    const all = typeof options === "object" && options?.all;
+    if (all) cb(null, entries);
+    else cb(null, entries[0].address, entries[0].family);
+  };
 }
 
 /**
@@ -175,10 +206,129 @@ export function isValidSparkId(id) {
 }
 
 /**
+ * SSH port. Missing or blank becomes 22. Anything else that is not an
+ * integer from 1 to 65535 returns null so callers can reject it.
+ * @param {unknown} value
+ * @returns {number | null}
+ */
+export function normalizeSshPort(value) {
+  if (value == null || value === "") return 22;
+  let n;
+  if (typeof value === "number") {
+    n = value;
+  } else if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    n = Number(value.trim());
+  } else {
+    return null;
+  }
+  if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+  return n;
+}
+
+/** A NUT UPS name: `ups` or `ups@host[:port]`; it is interpolated into the NAS survey, so no leading "-" (an upsc option). */
+export const NAS_UPS_NAME_RE = /^[A-Za-z0-9_.][A-Za-z0-9_.-]*(?:@[A-Za-z0-9_.:-]+)?$/;
+
+/** Per-unit NAS option defaults (thresholds in °C, SSD life in % remaining). */
+export const NAS_DEFAULTS = Object.freeze({
+  /** null = POLL_INTERVAL_DRIVES (60 s unless set in the environment). */
+  drivePollSeconds: null,
+  smartctl: true,
+  upsMonitoring: true,
+  upsName: null,
+  hddWarnC: 50,
+  hddCriticalC: 55,
+  ssdWarnC: 70,
+  ssdCriticalC: 80,
+  ssdLifeWarnPct: 10,
+});
+
+/** Accepted ranges for per-unit NAS options; the dialog uses the same limits. */
+export const NAS_OPTION_RANGES = Object.freeze({
+  drivePollSeconds: [15, 3600],
+  hddWarnC: [30, 80],
+  hddCriticalC: [30, 80],
+  ssdWarnC: [40, 100],
+  ssdCriticalC: [40, 100],
+  ssdLifeWarnPct: [1, 50],
+});
+
+/**
+ * Reject NAS options the registry would otherwise have to replace, so a saved
+ * value is always the one the user typed. Absent / null fields keep defaults.
+ * @param {unknown} nas
+ * @returns {string|null}
+ */
+export function validateNasOptions(nas) {
+  if (nas == null) return null;
+  if (typeof nas !== "object" || Array.isArray(nas)) return "NAS options must be an object";
+  const row = /** @type {Record<string, unknown>} */ (nas);
+  const resolved = { ...NAS_DEFAULTS };
+  for (const [key, [lo, hi]] of Object.entries(NAS_OPTION_RANGES)) {
+    const v = row[key];
+    if (v == null || v === "") continue;
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < lo || n > hi) return `NAS option ${key} must be a whole number from ${lo} to ${hi}`;
+    resolved[key] = n;
+  }
+  // Compare against the defaults for an omitted half, so a lone hddWarnC of 56 is rejected, not silently reset.
+  const pair = (warn, crit) => resolved[warn] >= resolved[crit];
+  if (pair("hddWarnC", "hddCriticalC")) return "NAS option hddWarnC must be below hddCriticalC";
+  if (pair("ssdWarnC", "ssdCriticalC")) return "NAS option ssdWarnC must be below ssdCriticalC";
+  const upsName = row.upsName;
+  if (upsName != null && upsName !== "" && !NAS_UPS_NAME_RE.test(String(upsName).trim())) {
+    return "Invalid UPS name (use a NUT name such as ups or ups@host)";
+  }
+  return null;
+}
+
+/**
  * Validate fields used for SSH/LLM probes. Returns null if ok, else error message.
- * @param {{ lanIp?: string, ssh?: { host?: string, user?: string } }} body
+ * @param {{ lanIp?: string, llmHost?: string, ssh?: { host?: string, user?: string, port?: unknown } }} body
  */
 export function validateSparkTarget(body) {
+  const user = body?.ssh?.user;
+  if (user != null && user !== "" && !isValidSshUser(user)) {
+    return "Invalid SSH user (allowed: letters, digits, . _ -)";
+  }
+  const llmHost = typeof body?.llmHost === "string" ? body.llmHost.trim() : body?.llmHost;
+  if (llmHost != null && llmHost !== "" && !isAllowedTargetHost(llmHost)) {
+    return `Invalid or disallowed llmHost: ${llmHost}`;
+  }
+  // Validate the optional Mac agent target where it is saved. A value that is
+  // stored but rejected by the collector constructor throws during startup.
+  const agentUrl = typeof body?.agent?.url === "string" ? body.agent.url.trim() : "";
+  if (agentUrl) {
+    try {
+      const parsed = new URL(agentUrl);
+      if (
+        !["http:", "https:"].includes(parsed.protocol) ||
+        parsed.username ||
+        parsed.password ||
+        parsed.search ||
+        parsed.hash ||
+        parsed.pathname !== "/" ||
+        !isAllowedTargetHost(parsed.hostname.replace(/^\[|\]$/g, ""))
+      ) {
+        return "Invalid Mac agent URL: use an HTTP(S) base URL without credentials, query or path and an allowed host";
+      }
+    } catch {
+      return "Invalid Mac agent URL";
+    }
+  }
+  if (body?.agent?.host != null && body.agent.host !== "" && !isAllowedTargetHost(String(body.agent.host))) {
+    return `Invalid or disallowed Mac agent host: ${body.agent.host}`;
+  }
+  if (body?.agent && Object.prototype.hasOwnProperty.call(body.agent, "port")) {
+    const raw = body.agent.port;
+    if (raw != null && raw !== "") {
+      const port = Number.parseInt(String(raw), 10);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return "Mac agent port must be an integer from 1 to 65535";
+      }
+    }
+  }
+  const nasError = validateNasOptions(body?.nas);
+  if (nasError) return nasError;
   const lanIp = body?.lanIp || "";
   const sshHost = body?.ssh?.host || "";
   const target = sshHost || lanIp;
@@ -191,9 +341,11 @@ export function validateSparkTarget(body) {
   if (lanIp && !isAllowedTargetHost(lanIp)) {
     return `Invalid or disallowed lanIp: ${lanIp}`;
   }
-  const user = body?.ssh?.user;
-  if (user != null && user !== "" && !isValidSshUser(user)) {
-    return "Invalid SSH user (allowed: letters, digits, . _ -)";
+  if (body?.ssh && Object.prototype.hasOwnProperty.call(body.ssh, "port")) {
+    const raw = body.ssh.port;
+    if (raw != null && raw !== "" && normalizeSshPort(raw) == null) {
+      return "SSH port must be an integer from 1 to 65535";
+    }
   }
   return null;
 }
@@ -241,6 +393,22 @@ export function validateDecodeBudget(concurrencies, maxTokens, limit = DECODE_BE
   );
   if (!Number.isFinite(work) || work <= 0 || work > limit) {
     const err = new Error(`Decode benchmark exceeds the ${limit}-token work budget`);
+    err.status = 429;
+    throw err;
+  }
+  return work;
+}
+
+export const DECODE_CONTEXT_WORK_LIMIT = 4_000_000;
+
+/** Deep-context decode prefills every stream of every level, so cap the total prompt tokens. */
+export function validateDecodeContextBudget(concurrencies, contextTokens, limit = DECODE_CONTEXT_WORK_LIMIT) {
+  const work = (Array.isArray(concurrencies) ? concurrencies : []).reduce(
+    (total, value) => total + Number(value || 0) * Number(contextTokens || 0),
+    0
+  );
+  if (!Number.isFinite(work) || work < 0 || work > limit) {
+    const err = new Error(`Deep-context decode exceeds the ${limit}-token prefill budget`);
     err.status = 429;
     throw err;
   }

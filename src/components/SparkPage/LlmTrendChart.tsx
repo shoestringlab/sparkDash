@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useTranslation } from "react-i18next";
 import { HISTORY_MAX, useMetricsHistory, useTimedMetricsHistory, avgPositive } from "../../hooks/metricsStore";
 import type { TimedSample } from "../../hooks/ringBuffer";
 
@@ -58,10 +59,6 @@ function fmtSpan(seconds: number): string {
   return `${h % 1 === 0 ? h : h.toFixed(1)}h`;
 }
 
-function historyLabel(): string {
-  return `last 30m · averages since page opened (up to ${fmtSpan(HISTORY_MAX * 2)})`;
-}
-
 /** Newest DISPLAY_WINDOW samples — the slice the chart draws. */
 function windowed(data: readonly number[]): readonly number[] {
   return data.length > DISPLAY_WINDOW ? data.slice(-DISPLAY_WINDOW) : data;
@@ -86,6 +83,7 @@ export function LlmTrendChart({
   sparkId: string;
   llmPort: number;
 }) {
+  const { t } = useTranslation("spark");
   const gen = useMetricsHistory(sparkId, `llm:${llmPort}.tps`);
   const prefill = useMetricsHistory(sparkId, `llm:${llmPort}.prefill`);
   const ttft = useMetricsHistory(sparkId, `llm:${llmPort}.ttft`);
@@ -111,31 +109,28 @@ export function LlmTrendChart({
   const hasData = genWin.length > 1 || prefillWin.length > 1;
 
   return (
-    <div className="border-t border-border pt-3 space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] uppercase tracking-wide text-muted">
-          tok/s history
-        </span>
-        <span className="text-[10px] text-muted">{historyLabel()}</span>
+    <div className="sp-section">
+      <div className="sp-section__head">
+        <span className="eyebrow">{t("llmTrend.title")}</span>
+        <span className="sp-muted">{t("llmTrend.window", { span: fmtSpan(HISTORY_MAX * 2) })}</span>
       </div>
       {!hasData ? (
-        <p className="text-[10px] text-muted">No samples yet.</p>
+        <p className="sp-muted">{t("llmTrend.empty")}</p>
       ) : (
         <svg
           viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
           preserveAspectRatio="none"
-          className="block w-full"
-          style={{ height: 64 }}
+          className="sp-trend-svg"
           role="img"
-          aria-label="Generation and prefill tokens per second over the last 30 minutes"
+          aria-label={t("llmTrend.chartLabel")}
         >
           {prefillPts.map((points, index) => (
             <g key={`prefill-${index}`}>
-              <path d={areaPath(points)} fill="var(--color-text)" opacity={0.1} />
+              <path d={areaPath(points)} fill="var(--color-info)" opacity={0.12} />
               <polyline
                 points={points}
                 fill="none"
-                stroke="var(--color-text)"
+                stroke="var(--color-info)"
                 strokeWidth="1.5"
                 vectorEffect="non-scaling-stroke"
                 strokeLinejoin="round"
@@ -159,22 +154,22 @@ export function LlmTrendChart({
           ))}
         </svg>
       )}
-      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] text-muted">
+      <div className="sp-trend-foot">
         <span>
-          Gen avg{" "}
-          <span className="font-tabular text-xs text-accent">{fmt(genAvg)}</span>
+          {t("llmTrend.generationAverage")}{" "}
+          <span className="mono text-accent">{fmt(genAvg)}</span>
         </span>
         <span>
-          Prefill avg{" "}
-          <span className="font-tabular text-xs text-text">{fmt(prefillAvg)}</span>
+          {t("llmTrend.prefillAverage")}{" "}
+          <span className="mono text-text">{fmt(prefillAvg)}</span>
         </span>
         <span>
-          TTFT avg{" "}
-          <span className="font-tabular text-xs text-muted">
+          {t("llmTrend.ttftAverage")}{" "}
+          <span className="mono">
             {ttftAvg != null ? `${ttftAvg.toFixed(3)}s` : "—"}
           </span>
         </span>
-        <span className="text-[9px]">avg over busy samples only</span>
+        <span>{t("llmTrend.busyOnly")}</span>
       </div>
     </div>
   );

@@ -179,3 +179,69 @@ test("patchSpark: a body without llmPorts never touches keys", () => {
   assert.deepEqual(r.llmApiKeyPorts(SPARK_ID), [8888]);
   assert.equal(r.getSpark(SPARK_ID).name, "renamed");
 });
+
+test("patchSpark: pointing a unit at another host drops its stored secrets", () => {
+  const r = loadRegistry([8888], { "8888": TEST_KEY }, { reset: true });
+  r.setPassword(SPARK_ID, "pw-test");
+  r.patchSpark(SPARK_ID, { lanIp: "127.0.0.1", ssh: { user: "root" } }); // Edit resends unchanged fields
+  assert.equal(r.hasPassword(SPARK_ID), true);
+  assert.equal(r.hasLlmApiKey(SPARK_ID, 8888), true);
+  r.patchSpark(SPARK_ID, { lanIp: "10.0.0.9" });
+  assert.equal(r.hasPassword(SPARK_ID), false);
+  assert.equal(r.hasLlmApiKey(SPARK_ID, 8888), false);
+  r.patchSpark(SPARK_ID, { lanIp: "10.0.0.10", ssh: { password: "pw-new" } });
+  assert.equal(r.getSpark(SPARK_ID).ssh.password, "pw-new");
+});
+
+test("patchSpark: a new SSH host drops the LLM API keys (bench tunnel endpoint)", () => {
+  const r = loadRegistry([8888], { "8888": TEST_KEY }, { reset: true });
+  r.patchSpark(SPARK_ID, { ssh: { user: "other" } }); // same host, same LLM
+  assert.equal(r.hasLlmApiKey(SPARK_ID, 8888), true);
+  r.patchSpark(SPARK_ID, { ssh: { host: "10.0.0.9" } });
+  assert.equal(r.getSpark(SPARK_ID).lanIp, "127.0.0.1");
+  assert.equal(r.hasLlmApiKey(SPARK_ID, 8888), false);
+});
+
+test("the secrets file is written owner-only, also over an older world-readable one", () => {
+  const file = process.env.SPARKS_SECRETS_PATH;
+  // An install from before this change left the file 0644.
+  fs.writeFileSync(file, "{}\n", { mode: 0o644 });
+  fs.chmodSync(file, 0o644);
+
+  saveSecrets(new Map([[SPARK_ID, "synthetic-test-password"]]));
+
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});
+
+test("loading leaves a symlinked secrets file and its target alone", async () => {
+  const { loadSecrets } = await import("../../secretsStore.js");
+  const file = process.env.SPARKS_SECRETS_PATH;
+  saveSecrets(new Map([[SPARK_ID, "synthetic-test-password"]]));
+  const target = `${file}.real`;
+  fs.renameSync(file, target);
+  fs.chmodSync(target, 0o644);
+  fs.symlinkSync(target, file);
+  try {
+    const { passwords } = loadSecrets();
+    assert.equal(passwords.get(SPARK_ID), "synthetic-test-password");
+    // The symlink is not a regular file, so the target's mode is not rewritten.
+    assert.equal(fs.statSync(target).mode & 0o777, 0o644);
+  } finally {
+    fs.unlinkSync(file);
+    fs.renameSync(target, file);
+  }
+});
+
+test("loading tightens a secrets file left world-readable by an older version", async () => {
+  const { loadSecrets } = await import("../../secretsStore.js");
+  const file = process.env.SPARKS_SECRETS_PATH;
+  saveSecrets(new Map([[SPARK_ID, "synthetic-test-password"]]));
+  // What an install from before the mode change still has on disk. A stable
+  // fleet may never save again, so the save-time mode alone would not reach it.
+  fs.chmodSync(file, 0o644);
+
+  const { passwords } = loadSecrets();
+
+  assert.equal(passwords.get(SPARK_ID), "synthetic-test-password");
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+});

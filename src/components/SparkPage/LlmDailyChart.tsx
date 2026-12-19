@@ -1,4 +1,5 @@
 import { useEffect, useId, useState, type KeyboardEvent } from "react";
+import { useTranslation } from "react-i18next";
 import { fetchLlmDaily } from "../../api/client";
 import type { LlmDailyDay } from "../../api/types";
 
@@ -16,6 +17,7 @@ function fmt(n: number | null | undefined): string {
  * run to tens of thousands, so large values go compact (`50k tok/s`).
  */
 export function formatAxisMax(max: number): string {
+  if (max >= 1_000_000) return `${(max / 1_000_000).toFixed(1).replace(/\.0$/, "")}M tok/s`;
   if (max >= 10_000) return `${(max / 1000).toFixed(0)}k tok/s`;
   if (max >= 1_000) return `${(max / 1000).toFixed(1).replace(/\.0$/, "")}k tok/s`;
   return `${fmt(max)} tok/s`;
@@ -31,16 +33,42 @@ export function barHeight(value: number, seriesMax: number, height: number): num
   return (Math.min(value, seriesMax) / seriesMax) * height;
 }
 
+type DailyTooltipCopy = {
+  decode: (peak: string, average: string) => string;
+  prefill: (peak: string, average: string) => string;
+  uncachedPrefill: (peak: string, average: string) => string;
+  cachedPrefill: (peak: string, average: string) => string;
+};
+
+const DEFAULT_TOOLTIP_COPY: DailyTooltipCopy = {
+  decode: (peak, average) => `Decode peak ${peak} tok/s (avg ${average})`,
+  prefill: (peak, average) => `Prefill peak ${peak} tok/s (avg ${average})`,
+  uncachedPrefill: (peak, average) => `Uncached prefill peak ${peak} tok/s (avg ${average})`,
+  cachedPrefill: (peak, average) => `Cached prefill peak ${peak} tok/s (avg ${average})`,
+};
+
+function tooltipLine(
+  template: (peak: string, average: string) => string,
+  peak: number | null,
+  average: number | null
+): string {
+  return template(fmt(peak), fmt(average));
+}
+
 /** Tooltip lines for one day: date, decode peak, prefill peak(s). */
-export function dailyTooltipLines(day: LlmDailyDay, hasSplit: boolean): string[] {
+export function dailyTooltipLines(
+  day: LlmDailyDay,
+  hasSplit: boolean,
+  copy: DailyTooltipCopy = DEFAULT_TOOLTIP_COPY
+): string[] {
   return [
     day.date,
-    `Decode peak ${fmt(day.decodeMax)} tok/s (avg ${fmt(day.decodeAvg)})`,
+    tooltipLine(copy.decode, day.decodeMax, day.decodeAvg),
     hasSplit
-      ? `Uncached prefill peak ${fmt(day.uncachedPrefillMax)} tok/s (avg ${fmt(day.uncachedPrefillAvg)})`
-      : `Prefill peak ${fmt(day.prefillMax)} tok/s (avg ${fmt(day.prefillAvg)})`,
+      ? tooltipLine(copy.uncachedPrefill, day.uncachedPrefillMax, day.uncachedPrefillAvg)
+      : tooltipLine(copy.prefill, day.prefillMax, day.prefillAvg),
     hasSplit
-      ? `Cached prefill peak ${fmt(day.cachedPrefillMax)} tok/s (avg ${fmt(day.cachedPrefillAvg)})`
+      ? tooltipLine(copy.cachedPrefill, day.cachedPrefillMax, day.cachedPrefillAvg)
       : null,
   ].filter((line): line is string => line != null);
 }
@@ -52,6 +80,7 @@ export function LlmDailyChart({
   sparkId: string;
   llmPort: number;
 }) {
+  const { t } = useTranslation("spark");
   const [days, setDays] = useState<LlmDailyDay[] | null>(null);
   /** Day under the pointer or keyboard cursor; null hides the tooltip. */
   const [active, setActive] = useState<number | null>(null);
@@ -87,8 +116,14 @@ export function LlmDailyChart({
   // Each series on its own 14-day scale (see barHeight).
   const decodeMax = Math.max(0, ...decodeVals);
   const prefillMax = Math.max(0, ...prefillVals);
-  const prefillName = hasSplit ? "uncached prefill" : "prefill";
+  const prefillName = hasSplit ? t("llmDaily.uncachedPrefill") : t("llmDaily.prefill");
   const axisLabel = (m: number) => (m > 0 ? formatAxisMax(m) : "—");
+  const tooltipCopy: DailyTooltipCopy = {
+    decode: (peak, average) => t("llmDaily.tooltip.decode", { peak, average }),
+    prefill: (peak, average) => t("llmDaily.tooltip.prefill", { peak, average }),
+    uncachedPrefill: (peak, average) => t("llmDaily.tooltip.uncachedPrefill", { peak, average }),
+    cachedPrefill: (peak, average) => t("llmDaily.tooltip.cachedPrefill", { peak, average }),
+  };
   const n = days.length;
   const gap = 1.5;
   const slot = CHART_W / n;
@@ -122,18 +157,16 @@ export function LlmDailyChart({
   };
 
   return (
-    <div className="border-t border-border pt-3 space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] uppercase tracking-wide text-muted">
-          Daily peak tok/s
-        </span>
-        <span className="text-[10px] text-muted">
-          <span className="text-accent">decode</span> ·{" "}
-          <span className="text-text opacity-60">{prefillName}</span> · own scales · 14d
+    <div className="sp-section">
+      <div className="sp-section__head">
+        <span className="eyebrow">{t("llmDaily.title")}</span>
+        <span className="sp-muted">
+          <span className="text-accent">{t("llmDaily.decode")}</span> ·{" "}
+          <span className="text-text opacity-60">{prefillName}</span> · {t("llmDaily.ownScales")} · {t("llmDaily.days", { count: 14 })}
         </span>
       </div>
       {!busy ? (
-        <p className="text-[10px] text-muted">No busy samples in the last 14 days.</p>
+        <p className="text-[10px] text-muted">{t("llmDaily.empty", { count: 14 })}</p>
       ) : (
         <div className="flex items-stretch gap-1.5">
           <div
@@ -145,14 +178,14 @@ export function LlmDailyChart({
               <span
                 className="block text-accent"
                 data-testid="daily-chart-ymax-decode"
-                title={`Decode scale: top of the chart is ${axisLabel(decodeMax)}`}
+                title={t("llmDaily.axis.decodeTitle", { value: axisLabel(decodeMax) })}
               >
                 {axisLabel(decodeMax)}
               </span>
               <span
                 className="block text-text opacity-60"
                 data-testid="daily-chart-ymax-prefill"
-                title={`${prefillName[0].toUpperCase()}${prefillName.slice(1)} scale: top of the chart is ${axisLabel(prefillMax)}`}
+                title={t("llmDaily.axis.prefillTitle", { series: `${prefillName[0].toUpperCase()}${prefillName.slice(1)}`, value: axisLabel(prefillMax) })}
               >
                 {axisLabel(prefillMax)}
               </span>
@@ -163,7 +196,12 @@ export function LlmDailyChart({
             className="relative rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-accent"
             tabIndex={0}
             role="group"
-            aria-label={`Daily peak decode and prefill tokens per second, last ${n} days. Each series has its own scale: decode 0 to ${axisLabel(decodeMax)}, ${prefillName} 0 to ${axisLabel(prefillMax)}. Use the arrow keys to read each day.`}
+            aria-label={t("llmDaily.aria.chart", {
+              count: n,
+              decodeMax: axisLabel(decodeMax),
+              prefillName,
+              prefillMax: axisLabel(prefillMax),
+            })}
             aria-describedby={activeDay ? tooltipId : undefined}
             onKeyDown={onKeyDown}
             onFocus={() => {
@@ -242,7 +280,7 @@ export function LlmDailyChart({
                     : { right: CHART_W - (activeIdx + 1) * slot }
                 }
               >
-                {dailyTooltipLines(activeDay, hasSplit).map((line, i) => (
+                {dailyTooltipLines(activeDay, hasSplit, tooltipCopy).map((line, i) => (
                   <div
                     key={i}
                     className={i === 0 ? "font-semibold text-text-strong" : "font-tabular"}

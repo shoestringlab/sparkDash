@@ -74,8 +74,38 @@ describe("headroomTone", () => {
 
   it("a host is discrete, a Spark (or unknown kind) unified", () => {
     expect(memoryModelFor("host")).toBe("discrete");
+    expect(memoryModelFor("host", "linux")).toBe("discrete");
+    expect(memoryModelFor("host", "darwin")).toBe("unified");
     expect(memoryModelFor("spark")).toBe("unified");
     expect(memoryModelFor(undefined)).toBe("unified");
+  });
+
+  it("the server's own classification wins over the kind/platform guess", () => {
+    // An APU host: small VRAM carve-out out of one system pool.
+    expect(memoryModelFor("host", "linux", { memoryModel: "unified" })).toBe("unified");
+    // A discrete host whose GPU happens to be AMD.
+    expect(memoryModelFor("host", "linux", { memoryModel: "discrete" })).toBe("discrete");
+    // A Spark or Mac stays unified even if a stale snapshot says otherwise.
+    expect(memoryModelFor("spark", "linux", { memoryModel: "discrete" })).toBe("discrete");
+    // No classification (older server) keeps the old guess.
+    expect(memoryModelFor("host", "linux", {})).toBe("discrete");
+    expect(memoryModelFor("host", "linux", null)).toBe("discrete");
+  });
+
+  it("vramContextFor passes the snapshot's classification to the model", () => {
+    const unit = {
+      id: "apu",
+      name: "apu",
+      kind: "host",
+      platform: "linux",
+      metrics: {
+        unifiedMemory: { total: 124_000, gpuUsed: 0, cpuUsed: 46_000, available: 78_000, percentage: 37, memoryModel: "unified" as const },
+        gpu: { vendors: ["amd"], vram: { used: 152, total: 1024, available: 872, percentage: 15 }, processes: [] },
+      },
+    } as unknown as ServingUnitLike;
+    const ctx = vramContextFor(unit, [unit]);
+    expect(ctx.model).toBe("unified");
+    expect(ctx.unified?.total).toBe(124_000);
   });
 });
 
@@ -124,7 +154,11 @@ describe("isLlmServing / servingEndpoint", () => {
     expect(isLlmServing(worker(), [head(false, true)])).toBe(false);
     expect(isLlmServing(worker(), [head(true, false)])).toBe(false);
     expect(isLlmServing(worker("spark-9"), [head(true, true)])).toBe(false);
-    expect(isLlmServing(worker(null), [head(true, true)])).toBe(false);
+    // No head configured: the fleet's only head stands in, but two heads are ambiguous.
+    expect(isLlmServing(worker(null), [head(true, true)])).toBe(true);
+    expect(
+      isLlmServing(worker(null), [head(true, true), { ...head(true, true), id: "spark-3" }]),
+    ).toBe(false);
     expect(isLlmServing(worker(), undefined)).toBe(false);
   });
 
@@ -157,9 +191,11 @@ describe("computeVramBreakdown", () => {
     expect(b.otherMB).toBe(0);
     expect(b.freeMB).toBe(7_412);
     expect(b.tone).toBe("low");
-    expect(b.kv).toEqual({ usage: 0.0549, poolGb: null, weightsGb: null, backend: "TensorFold" });
+    // TensorFold's ratio is one stream's share of its own window, not the shared pool's occupancy:
+    // it is not passed through as pool fill (the engine's own cache group carries the pool).
+    expect(b.kv).toEqual({ usage: null, poolGb: null, weightsGb: null, backend: "TensorFold" });
     expect(legendItems(b).map((i) => `${i.label} ${i.gb}`)).toEqual([
-      "Engine 98.6",
+      "Model 98.6",
       "System 15.8",
       "Free 7.2",
     ]);
@@ -198,7 +234,7 @@ describe("computeVramBreakdown", () => {
     expect(b.tone).toBe("ok");
     expect(b.kv).toEqual({ usage: 0.05, poolGb: 10.729, weightsGb: 71.066, backend: backendLabel("sglang") });
     expect(legendItems(b).map((i) => `${i.label} ${i.gb}`)).toEqual([
-      "Engine 91.7",
+      "Model 91.7",
       "Other 0.7",
       "Free 3.2",
     ]);
@@ -214,6 +250,17 @@ describe("computeVramBreakdown", () => {
     )!;
     expect(b.freeMB).toBe(97_887);
     expect(b.segments).toEqual([]);
+  });
+
+  it("does not call a TensorFold pool nearly full from the per-stream ratio", () => {
+    const b = computeVramBreakdown(SPARK1_VRAM, SPARK1_PROCS, {
+      model: "unified",
+      unified: { ...SPARK1_UM, available: 60_000, cpuUsed: 4_000, gpuUsed: 50_000 },
+      serving: true,
+      endpoint: { available: true, backend: "tensorfold", kvCacheUsage: 0.97 },
+    })!;
+    expect(b.kv?.usage).toBeNull();
+    expect(verdict(b)).toBe("Plenty of headroom");
   });
 
   it("flags a nearly full KV pool and a critical discrete card in the verdict", () => {
@@ -269,5 +316,21 @@ describe("computeVramBreakdown", () => {
       [],
     );
     expect(ctx).toEqual({ model: "discrete", unified: null, serving: true, endpoint: SGLANG_EP });
+  });
+
+  it("honours shared GTT headroom and avoids single-Model label when multiple models share an unattributed pool (#480)", () => {
+    const b = computeVramBreakdown(
+      { used: 64_000, total: 65_536, available: 21_536, sharedUsed: 42_156 },
+      [],
+      {
+        model: "discrete",
+        unified: null,
+        serving: true,
+        endpoint: { available: true, backend: "lemonade", modelId: "m1", models: ["m1", "m2"] },
+      },
+    )!;
+    expect(b.freeMB).toBe(21_536);
+    expect(b.tone).toBe("ok");
+    expect(b.segments).toEqual([{ key: "gpu", mb: 64_000 }]);
   });
 });
